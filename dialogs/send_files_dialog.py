@@ -1,14 +1,14 @@
 from PyQt5 import QtCore
 from PyQt5.QtWidgets import (QDialog, QListWidget,
                              QListWidgetItem, QHBoxLayout, QPushButton, QVBoxLayout,
-                             QWidget, QSizePolicy, QLabel, QLineEdit, QButtonGroup,
-                             QRadioButton)
+                             QWidget, QSizePolicy, QLabel, QLineEdit)
 from UI import send_files_dlg
 from .base_dialog import sc_class2str, wrap_server_info_in_frame, validate_work_dir
+from .source_list_dialog_mixin import SourceListDialogMixin
 from utils.config_schema import derive_home
 
 
-class SendFilesDialog(QDialog, send_files_dlg.Ui_Dialog):
+class SendFilesDialog(QDialog, send_files_dlg.Ui_Dialog, SourceListDialogMixin):
     """初始化对象时，需要传入主窗口，因为按下生成快捷方式按钮后需要主窗口调用添加快捷按钮的方法"""
 
     def __init__(self, parent=None):
@@ -51,10 +51,7 @@ class SendFilesDialog(QDialog, send_files_dlg.Ui_Dialog):
         self.save_pushButton.clicked.connect(self.create_sc)
         self.reset_pushButton.clicked.connect(self.reset)
         self.close_pushButton.clicked.connect(self.close)
-        for server in self.parent.servers_cfg:
-            self.server_comboBox.addItem(server['服务器名称'], server)
-        self.server_comboBox.setCurrentIndex(-1)
-        self.server_comboBox.activated.connect(self.select_server)
+        self._load_server_list()
 
         # IP输入框变化时，自动生成快捷按钮名称
         self.linux_ip_lineEdit.textChanged.connect(self._on_ip_changed)
@@ -167,143 +164,6 @@ class SendFilesDialog(QDialog, send_files_dlg.Ui_Dialog):
         self.source_list.currentRowChanged.connect(self._on_source_selected)
         self.source_list.itemDoubleClicked.connect(self._on_source_double_clicked)
 
-    def _rebuild_filter_frame(self):
-        """
-        重建筛选条件 frame 的内容：
-        把"文件名包含"那一行替换成两行：
-        - 名称包含：标签 + 输入框（用/分隔） + 逻辑：和/或
-        - 名称不包含：标签 + 输入框（用/分隔） + 逻辑：和/或
-        """
-        # 从 frame 里的 gridLayout_2 中移除原来的"文件名包含"行控件
-        self.gridLayout_2.removeWidget(self.label_9)
-        self.gridLayout_2.removeWidget(self.filename_lineEdit)
-        self.label_9.setParent(None)
-        self.label_9.deleteLater()
-        self.filename_lineEdit.setParent(None)
-        self.filename_lineEdit.deleteLater()
-
-        # ---- 名称包含行 ----
-        self.label_include = QLabel("名称包含")
-        self.include_lineEdit = QLineEdit()
-        self.include_lineEdit.setPlaceholderText("多个关键词用 / 分隔")
-
-        # 逻辑切换（和输入框同一行）
-        include_logic_widget = QWidget()
-        include_logic_layout = QHBoxLayout(include_logic_widget)
-        include_logic_layout.setContentsMargins(0, 0, 0, 0)
-        include_logic_layout.setSpacing(6)
-        include_logic_label = QLabel("逻辑：")
-        self.include_radio_and = QRadioButton("和")
-        self.include_radio_or = QRadioButton("或")
-        self.include_radio_or.setChecked(True)
-        self.include_logic_group = QButtonGroup(self)
-        self.include_logic_group.addButton(self.include_radio_and)
-        self.include_logic_group.addButton(self.include_radio_or)
-        include_logic_layout.addWidget(include_logic_label)
-        include_logic_layout.addWidget(self.include_radio_and)
-        include_logic_layout.addWidget(self.include_radio_or)
-
-        # 放入 gridLayout_2 第2行：标签(0列) + 输入框(1列左) + 逻辑(1列右)
-        # 用一个容器把输入框和逻辑放在一起
-        include_row_widget = QWidget()
-        include_row_layout = QHBoxLayout(include_row_widget)
-        include_row_layout.setContentsMargins(0, 0, 0, 0)
-        include_row_layout.setSpacing(8)
-        include_row_layout.addWidget(self.include_lineEdit, 1)
-        include_row_layout.addWidget(include_logic_widget)
-
-        self.gridLayout_2.addWidget(self.label_include, 2, 0, 1, 1)
-        self.gridLayout_2.addWidget(include_row_widget, 2, 1, 1, 1)
-
-        # ---- 名称不包含行 ----
-        self.label_exclude = QLabel("名称不包含")
-        self.exclude_lineEdit = QLineEdit()
-        self.exclude_lineEdit.setPlaceholderText("多个关键词用 / 分隔")
-
-        exclude_logic_widget = QWidget()
-        exclude_logic_layout = QHBoxLayout(exclude_logic_widget)
-        exclude_logic_layout.setContentsMargins(0, 0, 0, 0)
-        exclude_logic_layout.setSpacing(6)
-        exclude_logic_label = QLabel("逻辑：")
-        self.exclude_radio_and = QRadioButton("和")
-        self.exclude_radio_or = QRadioButton("或")
-        self.exclude_radio_and.setChecked(True)  # 不包含默认"和"
-        self.exclude_logic_group = QButtonGroup(self)
-        self.exclude_logic_group.addButton(self.exclude_radio_and)
-        self.exclude_logic_group.addButton(self.exclude_radio_or)
-        exclude_logic_layout.addWidget(exclude_logic_label)
-        exclude_logic_layout.addWidget(self.exclude_radio_and)
-        exclude_logic_layout.addWidget(self.exclude_radio_or)
-
-        exclude_row_widget = QWidget()
-        exclude_row_layout = QHBoxLayout(exclude_row_widget)
-        exclude_row_layout.setContentsMargins(0, 0, 0, 0)
-        exclude_row_layout.setSpacing(8)
-        exclude_row_layout.addWidget(self.exclude_lineEdit, 1)
-        exclude_row_layout.addWidget(exclude_logic_widget)
-
-        self.gridLayout_2.addWidget(self.label_exclude, 3, 0, 1, 1)
-        self.gridLayout_2.addWidget(exclude_row_widget, 3, 1, 1, 1)
-
-        # 设置列宽比例，和原来一致
-        self.gridLayout_2.setColumnStretch(0, 1)
-        self.gridLayout_2.setColumnStretch(1, 4)
-        # 内边距与服务器信息边框保持一致
-        self.gridLayout_2.setContentsMargins(8, 8, 8, 8)
-        self.gridLayout_2.setVerticalSpacing(6)
-
-    def _move_filter_frame_into_grid(self):
-        """
-        将筛选条件 frame 从 verticalLayout 移到 gridLayout 中，
-        放在源路径列表下面、目的路径上面。
-        """
-        # 从 verticalLayout 中移除 frame
-        self.verticalLayout.removeWidget(self.frame)
-
-        # 放到 gridLayout 第2行（源路径列表下面），跨2列
-        self.gridLayout.addWidget(self.frame, 2, 0, 1, 2)
-
-    def _refresh_filter_title(self, row):
-        """更新筛选条件标题，显示当前是第几号"""
-        if row < 0:
-            self.label_12.setText("源路径筛选条件")
-        else:
-            self.label_12.setText(f"第{row + 1}号源路径筛选条件")
-
-    def _update_item_display(self, row):
-        """更新列表中某一行的显示文本（带序号）"""
-        if row < 0 or row >= len(self.source_items):
-            return
-        item = self.source_list.item(row)
-        path = self.source_items[row]['路径']
-        display = f"{row + 1}. {path}" if path else f"{row + 1}. (未设置路径，请双击编辑)"
-        item.setText(display)
-        item.setToolTip(path)
-
-    def _refresh_all_item_numbers(self):
-        """重新刷新所有条目的序号（删除后调用）"""
-        for i in range(len(self.source_items)):
-            self._update_item_display(i)
-
-    def _add_source_item(self, path, modify_time="全部", include=None, exclude=None):
-        """添加一条源路径条目"""
-        if include is None:
-            include = {"关键词": [], "逻辑": "或"}
-        if exclude is None:
-            exclude = {"关键词": [], "逻辑": "和"}
-        item_data = {
-            '路径': path,
-            '修改时间': modify_time,
-            '名称包含': include,
-            '名称不包含': exclude
-        }
-        self.source_items.append(item_data)
-        item = QListWidgetItem("")
-        self.source_list.addItem(item)
-        row = len(self.source_items) - 1
-        self._update_item_display(row)
-        return row
-
     def _on_add_file(self):
         """添加文件按钮：打开原生文件选择对话框"""
         from PyQt5.QtWidgets import QFileDialog
@@ -319,81 +179,6 @@ class SendFilesDialog(QDialog, send_files_dlg.Ui_Dialog):
         if path:
             row = self._add_source_item(path)
             self.source_list.setCurrentRow(row)
-
-    def _on_del_source(self):
-        """删除当前选中条目"""
-        row = self.source_list.currentRow()
-        if row < 0:
-            return
-        if len(self.source_items) <= 1:
-            # 至少保留一条
-            return
-        self.source_items.pop(row)
-        self.source_list.takeItem(row)
-        # 删除后刷新所有序号
-        self._refresh_all_item_numbers()
-        if row >= len(self.source_items):
-            row = len(self.source_items) - 1
-        self.source_list.setCurrentRow(row)
-
-    def _on_source_selected(self, row):
-        """选中条目变化：加载该条目的筛选条件到编辑区"""
-        if row < 0 or row >= len(self.source_items):
-            return
-        self._ignore_filter_change = True
-        item = self.source_items[row]
-        if item['修改时间'] in self.time_dic:
-            self.time_comboBox.setCurrentIndex(self.time_dic[item['修改时间']])
-        else:
-            self.time_comboBox.setCurrentIndex(0)
-
-        # 名称包含
-        inc = item.get('名称包含', {"关键词": [], "逻辑": "或"})
-        self.include_lineEdit.setText("/".join(inc.get('关键词', [])) if isinstance(inc, dict) else (inc if inc else ""))
-        if isinstance(inc, dict):
-            if inc.get('逻辑') == '和':
-                self.include_radio_and.setChecked(True)
-            else:
-                self.include_radio_or.setChecked(True)
-        else:
-            self.include_radio_or.setChecked(True)
-
-        # 名称不包含
-        exc = item.get('名称不包含', {"关键词": [], "逻辑": "和"})
-        self.exclude_lineEdit.setText("/".join(exc.get('关键词', [])) if isinstance(exc, dict) else "")
-        if isinstance(exc, dict):
-            if exc.get('逻辑') == '和':
-                self.exclude_radio_and.setChecked(True)
-            else:
-                self.exclude_radio_or.setChecked(True)
-        else:
-            self.exclude_radio_and.setChecked(True)
-
-        self._refresh_filter_title(row)
-        self._ignore_filter_change = False
-
-    def _on_filter_changed(self):
-        """筛选条件编辑区变化：写回当前选中条目"""
-        if self._ignore_filter_change:
-            return
-        row = self.source_list.currentRow()
-        if row < 0 or row >= len(self.source_items):
-            return
-
-        # 读取包含
-        inc_text = self.include_lineEdit.text().strip()
-        inc_keywords = [k.strip() for k in inc_text.split("/") if k.strip()]
-        inc_logic = "和" if self.include_radio_and.isChecked() else "或"
-        self.source_items[row]['名称包含'] = {"关键词": inc_keywords, "逻辑": inc_logic}
-
-        # 读取不包含
-        exc_text = self.exclude_lineEdit.text().strip()
-        exc_keywords = [k.strip() for k in exc_text.split("/") if k.strip()]
-        exc_logic = "和" if self.exclude_radio_and.isChecked() else "或"
-        self.source_items[row]['名称不包含'] = {"关键词": exc_keywords, "逻辑": exc_logic}
-
-        # 修改时间
-        self.source_items[row]['修改时间'] = self.time_comboBox.currentText()
 
     def _on_source_double_clicked(self, item):
         """双击条目：重新选择路径（按原路径类型弹对应对话框）"""
@@ -413,21 +198,9 @@ class SendFilesDialog(QDialog, send_files_dlg.Ui_Dialog):
             self.source_items[row]['路径'] = path
             self._update_item_display(row)
 
-    def _on_ip_changed(self, ip):
-        """手动填写IP时，自动生成快捷按钮名称"""
-        if getattr(self, '_loading', False):
-            return
-        if self.server_comboBox.currentIndex() != -1:
-            return
-        if ip.strip():
-            self.sc_name_lineEdit.setText(f'{sc_class2str[self.__class__.__name__]}：{ip}')
-        else:
-            self.sc_name_lineEdit.clear()
-
-    def _on_username_changed(self, username):
-        """用户名变化时自动更新临时文件路径"""
-        if username:
-            self.work_dir_lineEdit.setText(derive_home(username))
+    def _reset_target(self):
+        """重置服务器目的路径控件"""
+        self.server_path_lineEdit.clear()
 
     def create_sc(self):
         text_list = [
@@ -522,31 +295,5 @@ class SendFilesDialog(QDialog, send_files_dlg.Ui_Dialog):
 
         self._loading = False  # 加载完成
 
-    def reset(self):
-        # 与 base_dialog.reset 对齐：只取消当前选中，保留服务器下拉列表
-        self.server_comboBox.setCurrentIndex(-1)
-        self.linux_ip_lineEdit.clear()
-        self.username_lineEdit.clear()
-        self.passwd_lineEdit.clear()
-        self.sshport_lineEdit.clear()
-        self.work_dir_lineEdit.clear()
-        self.server_path_lineEdit.clear()
-        self.sc_name_lineEdit.clear()
-        # 重置源路径列表
-        self.source_items = []
-        self.source_list.clear()
-        self.time_comboBox.setCurrentIndex(0)
-        self.include_lineEdit.clear()
-        self.exclude_lineEdit.clear()
-        self.include_radio_or.setChecked(True)
-        self.exclude_radio_and.setChecked(True)
         # 重置后列表为空，不添加条目
 
-    def select_server(self, index):
-        self.linux_ip_lineEdit.setText(self.server_comboBox.currentData()['IP'])
-        self.sshport_lineEdit.setText(self.server_comboBox.currentData()['端口'])
-        self.username_lineEdit.setText(self.server_comboBox.currentData()['用户名'])
-        self.passwd_lineEdit.setText(self.server_comboBox.currentData()['密码'])
-        self.sc_name_lineEdit.setText(f'{sc_class2str[self.__class__.__name__]}：' + self.server_comboBox.currentText())
-        # 选择服务器时，同步更新临时文件路径
-        self.work_dir_lineEdit.setText(derive_home(self.server_comboBox.currentData()['用户名']))

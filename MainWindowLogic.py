@@ -1,5 +1,4 @@
 import os
-import re
 import sys
 from PyQt5 import QtWidgets, QtCore, QtGui
 from PyQt5.QtCore import QThread, QTimer
@@ -12,7 +11,8 @@ from utils import ssh_tools, windows_tools, qthread_worker
 import json
 import datetime
 from utils.logger import log_progress
-from utils.config_schema import normalize_button_config, find_missing_required
+from utils.config_schema import normalize_button_config, find_missing_required, NON_BATCH_COMMAND_TYPES
+from utils.validators import has_invalid_filename_chars
 from dialogs import (SendCMDDialog, SendCMD2Dialog, SendFilesDialog, GetFilesDialog, CopyFilesDialog,
                      SetServerDialog, ResourceMonitorDialog1, ResourceMonitorDialog2,
                      WeakNetDialog1, WeakNetControlDialog, HelpDialog, ServerCheckDialog,
@@ -434,6 +434,39 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
 
         # 延迟设置 splitter 初始比例：等窗口最大化、真实尺寸确定后再设
         QtCore.QTimer.singleShot(50, self._init_splitter_sizes)
+
+    # ---------- 后台线程登记（sc_threads 的统一写入入口） ----------
+    def _register_thread(self, thread, worker, **extra):
+        """登记后台线程并返回线程名（sc_thread_N）。
+        extra 存放 tool/button_id 等附加元数据，与 thread/worker 一同存入 sc_threads"""
+        self.thread_count += 1
+        thread_name = f'sc_thread_{self.thread_count}'
+        info = {"thread": thread, "worker": worker}
+        info.update(extra)
+        self.sc_threads[thread_name] = info
+        return thread_name
+
+    def _unregister_thread(self, thread_name):
+        """注销后台线程（幂等）"""
+        self.sc_threads.pop(thread_name, None)
+
+    def _abort_threads(self, predicate):
+        """中止满足 predicate(thread_info) 的线程：先发 Ctrl+C 再置中止标志，
+        返回命中的线程数"""
+        count = 0
+        for thread_info in list(self.sc_threads.values()):
+            if not isinstance(thread_info, dict) or not predicate(thread_info):
+                continue
+            tool = thread_info.get('tool')
+            if tool is not None:
+                if type(tool) == ssh_tools.SSHTools:
+                    if tool.is_connected():
+                        tool.send_command_interactive(chr(3))
+                        tool.abort()
+                elif type(tool) == windows_tools.WindowsTools:
+                    tool.abort()
+            count += 1
+        return count
 
     def _init_splitter_sizes(self):
         """窗口显示后设置 splitter 初始分配比例"""
@@ -1146,7 +1179,7 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
         def on_thread_finished():
             """线程结束清理资源"""
             thread.deleteLater()
-            self.sc_threads.pop(thread_name)
+            self._unregister_thread(thread_name)
 
         # 初始化worker
         worker = qthread_worker.OneClickWorker(
@@ -1170,14 +1203,8 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
         thread.finished.connect(on_thread_finished)
 
         # 保存线程信息
-        self.thread_count += 1
-        thread_name = f'sc_thread_{self.thread_count}'
-        self.sc_threads[thread_name] = {
-            "tool": ssh_tool,
-            "thread": thread,
-            "worker": worker,
-            "button_id": button_id
-        }
+        thread_name = self._register_thread(
+            thread, worker, tool=ssh_tool, button_id=button_id)
 
         thread.start()
 
@@ -1243,7 +1270,7 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
 
         def on_thread_finished():
             thread.deleteLater()
-            self.sc_threads.pop(thread_name)
+            self._unregister_thread(thread_name)
 
         # 初始化worker
         worker = qthread_worker.OneClickWorker(
@@ -1275,14 +1302,8 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
         thread.finished.connect(on_thread_finished)
 
         # 保存worker和线程信息
-        self.thread_count += 1
-        thread_name = f'sc_thread_{self.thread_count}'
-        self.sc_threads[thread_name] = {
-            "tool": ssh_tool,
-            "thread": thread,
-            "worker": worker,
-            "button_id": button_id
-        }
+        thread_name = self._register_thread(
+            thread, worker, tool=ssh_tool, button_id=button_id)
         # 记录回显标签与会话的关联：关闭该标签时终止对应回显会话
         conn['sc_thread'] = thread_name
 
@@ -1393,7 +1414,7 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
 
         def on_thread_finished():
             thread.deleteLater()
-            self.sc_threads.pop(thread_name)
+            self._unregister_thread(thread_name)
 
         # 初始化worker（携带操作上下文：线程内 ssh_tools 日志自动带按钮名前缀，
         # 进度通过 logger 的 progress_signal 统一进入运行信息面板）
@@ -1418,14 +1439,8 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
         thread.finished.connect(on_thread_finished)
 
         # 保存线程信息
-        self.thread_count += 1
-        thread_name = f'sc_thread_{self.thread_count}'
-        self.sc_threads[thread_name] = {
-            "tool": ssh_tool,
-            "thread": thread,
-            "worker": worker,
-            "button_id": button_id
-        }
+        thread_name = self._register_thread(
+            thread, worker, tool=ssh_tool, button_id=button_id)
 
         thread.start()
 
@@ -1486,14 +1501,13 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
         archive_name = ''
         if pack_enable:
             current_time = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            # 默认串精确匹配渲染为「时间-IP.tar」（打包不压缩，禁止 .tar.gz 名不副实；
-            # 兼容旧版默认串 .tar.gz，同样落为 .tar）
+            # 默认串精确匹配渲染为「时间-IP.tar」（打包不压缩）
             template = str(sc_cfg.get('打包文件名') or '').strip() or '当前时间_IP.tar'
-            if template in ('当前时间_IP.tar', '当前时间_IP.tar.gz'):
+            if template == '当前时间_IP.tar':
                 archive_name = f"{current_time}-{sc_cfg['IP']}.tar"
             else:
                 archive_name = template.replace('{时间}', current_time).replace('{IP}', sc_cfg['IP'])
-            if re.search(r'[\\/:*?"<>|]', archive_name):
+            if has_invalid_filename_chars(archive_name):
                 self.update_run_info(f'<{button_name}> 打包文件名含 Windows 非法字符: {archive_name}', 'ERROR')
                 self.set_button_executing(button_id, False)
                 return
@@ -1524,7 +1538,7 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
 
         def on_thread_finished():
             thread.deleteLater()
-            self.sc_threads.pop(thread_name)
+            self._unregister_thread(thread_name)
 
         # 初始化worker
         worker = qthread_worker.OneClickWorker(
@@ -1546,14 +1560,8 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
         thread.finished.connect(on_thread_finished)
 
         # 保存线程信息
-        self.thread_count += 1
-        thread_name = f'sc_thread_{self.thread_count}'
-        self.sc_threads[thread_name] = {
-            "tool": ssh_tool,
-            "thread": thread,
-            "worker": worker,
-            "button_id": button_id
-        }
+        thread_name = self._register_thread(
+            thread, worker, tool=ssh_tool, button_id=button_id)
 
         thread.start()
 
@@ -1611,7 +1619,7 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
 
         def on_thread_finished():
             thread.deleteLater()
-            self.sc_threads.pop(thread_name)
+            self._unregister_thread(thread_name)
 
         # 初始化worker
         worker = qthread_worker.OneClickWorker(
@@ -1633,14 +1641,8 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
         thread.finished.connect(on_thread_finished)
 
         # 保存线程信息
-        self.thread_count += 1
-        thread_name = f'sc_thread_{self.thread_count}'
-        self.sc_threads[thread_name] = {
-            "tool": win_tool,
-            "thread": thread,
-            "worker": worker,
-            "button_id": button_id
-        }
+        thread_name = self._register_thread(
+            thread, worker, tool=win_tool, button_id=button_id)
 
         thread.start()
 
@@ -2413,14 +2415,11 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
             execute_upload, op_name=button_name, op_id=exec_id
         )
 
-        self.thread_count += 1
-        thread_name = f'sc_thread_{self.thread_count}'
         thread = QThread()
         worker.moveToThread(thread)
 
         def on_thread_finished():
-            if thread_name in self.sc_threads:
-                del self.sc_threads[thread_name]
+            self._unregister_thread(thread_name)
 
         worker.finished.connect(on_worker_finished)
         worker.finished.connect(worker.deleteLater)
@@ -2428,7 +2427,7 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
         thread.finished.connect(on_thread_finished)
         thread.finished.connect(thread.deleteLater)
 
-        self.sc_threads[thread_name] = {"thread": thread, "worker": worker}
+        thread_name = self._register_thread(thread, worker)
         thread.start()
 
     def _fb_download(self, remote_items, local_dir):
@@ -2474,13 +2473,13 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
         def execute_direct_download():
             """第一段：逐项直传。返回 {'failed': [(路径,是否目录)...],
             'errors': [失败原因...], 'aborted': 是否被用户中止}"""
-            ssh_tool.transfer_stat = 1
+            ssh_tool.begin_transfer()
 
             def make_progress(idx, total_n):
                 """字节级进度 + 中止检查二合一（SFTP 分支的 _print_progress 不生效，
                 中止检查必须由本回调承担；SCP 分支同样走这里）"""
                 def cb(name, size, sent):
-                    if ssh_tool.transfer_stat == 0:
+                    if ssh_tool.is_aborted():
                         raise ssh_tools.TransferAborted("传输被中止")
                     progress_cb('download', sent, size,
                                 f"{name}|{size}|{sent}|{idx}|{total_n}")
@@ -2509,7 +2508,7 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
                         failed.append((remote_path, is_dir))
                         errors.append(f"{remote_path}: {e}")
             finally:
-                ssh_tool.transfer_stat = 0
+                ssh_tool.end_transfer()
             return {'failed': failed, 'errors': errors, 'aborted': aborted}
 
         def ask_sudo_retry(failed, errors):
@@ -2528,8 +2527,6 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
 
         def spawn_worker(func, handler, op_id):
             """起后台线程执行 func，结束后主线程回调 handler(result)，随后退出线程"""
-            self.thread_count += 1
-            thread_name = f'sc_thread_{self.thread_count}'
             thread = QThread()
             worker = qthread_worker.OneClickWorker(
                 func, op_name=button_name, op_id=op_id)
@@ -2542,8 +2539,7 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
                     thread.quit()
 
             def on_thread_finished():
-                if thread_name in self.sc_threads:
-                    del self.sc_threads[thread_name]
+                self._unregister_thread(thread_name)
 
             worker.finished.connect(on_finished)
             worker.finished.connect(worker.deleteLater)
@@ -2551,8 +2547,7 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
             thread.finished.connect(on_thread_finished)
             thread.finished.connect(thread.deleteLater)
 
-            self.sc_threads[thread_name] = {"thread": thread, "worker": worker,
-                                            "tool": ssh_tool}
+            thread_name = self._register_thread(thread, worker, tool=ssh_tool)
             thread.start()
 
         def finish_success():
@@ -2645,11 +2640,11 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
             log_progress(self.logger, phase, current, total, extra)
 
         def execute_download():
-            ssh_tool.transfer_stat = 1
+            ssh_tool.begin_transfer()
 
             def progress(name, size, sent):
                 # 字节级进度（运行信息面板同行刷新）+ 中止检查
-                if ssh_tool.transfer_stat == 0:
+                if ssh_tool.is_aborted():
                     raise ssh_tools.TransferAborted("传输被中止")
                 progress_cb('download', sent, size)
 
@@ -2670,7 +2665,7 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
                         pass
                     return {'ok': False, 'error': str(e)}
             finally:
-                ssh_tool.transfer_stat = 0
+                ssh_tool.end_transfer()
 
         def on_worker_finished(result, _conn_id=conn_id, _remote=remote_path,
                                _choose=choose_app, _work_dir=temp_dir):
@@ -2747,8 +2742,6 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
                     '名称包含': {'关键词': [], '逻辑': '或'},
                     '名称不包含': {'关键词': [], '逻辑': '和'}
                 }]
-                self.thread_count += 1
-                retry_name = f'sc_thread_{self.thread_count}'
                 retry_thread = QThread()
                 retry_worker = qthread_worker.OneClickWorker(
                     lambda: ssh_tool.get_files(source_items, _work_dir,
@@ -2763,17 +2756,15 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
                         _t.quit()
 
                 def on_retry_thread_finished():
-                    if retry_name in self.sc_threads:
-                        del self.sc_threads[retry_name]
+                    self._unregister_thread(retry_name)
 
                 retry_worker.finished.connect(on_retry_done)
                 retry_worker.finished.connect(retry_worker.deleteLater)
                 retry_thread.started.connect(retry_worker.run_task)
                 retry_thread.finished.connect(on_retry_thread_finished)
                 retry_thread.finished.connect(retry_thread.deleteLater)
-                self.sc_threads[retry_name] = {"thread": retry_thread,
-                                               "worker": retry_worker,
-                                               "tool": ssh_tool}
+                retry_name = self._register_thread(
+                    retry_thread, retry_worker, tool=ssh_tool)
                 retry_thread.start()
             finally:
                 thread.quit()
@@ -2782,14 +2773,11 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
             execute_download, op_name=button_name, op_id=exec_id
         )
 
-        self.thread_count += 1
-        thread_name = f'sc_thread_{self.thread_count}'
         thread = QThread()
         worker.moveToThread(thread)
 
         def on_thread_finished():
-            if thread_name in self.sc_threads:
-                del self.sc_threads[thread_name]
+            self._unregister_thread(thread_name)
 
         worker.finished.connect(on_worker_finished)
         worker.finished.connect(worker.deleteLater)
@@ -2797,8 +2785,7 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
         thread.finished.connect(on_thread_finished)
         thread.finished.connect(thread.deleteLater)
 
-        self.sc_threads[thread_name] = {"thread": thread, "worker": worker,
-                                        "tool": ssh_tool}
+        thread_name = self._register_thread(thread, worker, tool=ssh_tool)
         thread.start()
 
     def _fb_open_with(self, remote_path):
@@ -2980,14 +2967,11 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
             execute_upload, op_name=button_name, op_id=exec_id
         )
 
-        self.thread_count += 1
-        thread_name = f'sc_thread_{self.thread_count}'
         thread = QThread()
         worker.moveToThread(thread)
 
         def on_thread_finished():
-            if thread_name in self.sc_threads:
-                del self.sc_threads[thread_name]
+            self._unregister_thread(thread_name)
 
         worker.finished.connect(on_worker_finished)
         worker.finished.connect(worker.deleteLater)
@@ -2995,7 +2979,7 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
         thread.finished.connect(on_thread_finished)
         thread.finished.connect(thread.deleteLater)
 
-        self.sc_threads[thread_name] = {"thread": thread, "worker": worker}
+        thread_name = self._register_thread(thread, worker)
         thread.start()
 
     def show_button_context_menu(self, pos, button_id):
@@ -3077,30 +3061,12 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
     def stop_single_button(self, button_id):
         """停止单个按钮的线程"""
         button_name = self.sc_buttons[button_id]['config']['指令名称']
-        stopped_count = 0
-        thread_names_to_stop = []
-        for thread_name, thread_info in self.sc_threads.items():
-            if 'button_id' in thread_info and thread_info['button_id'] == button_id:
-                thread_names_to_stop.append(thread_name)
-
-        if not thread_names_to_stop:
-            self.update_run_info(f'<{button_name}> 没有正在执行的指令', 'WARNING')
-            return
-
-        for thread_name in thread_names_to_stop:
-            thread_info = self.sc_threads[thread_name]
-            if 'tool' in thread_info:
-                if type(thread_info['tool']) == ssh_tools.SSHTools:
-                    if thread_info['tool'].is_connected():
-                        thread_info['tool'].send_command_interactive(chr(3))
-                        thread_info['tool'].transfer_stat = 0
-                        thread_info['tool'].win_tool.transfer_stat = 0
-                elif type(thread_info['tool']) == windows_tools.WindowsTools:
-                    thread_info['tool'].transfer_stat = 0
-            stopped_count += 1
-
+        stopped_count = self._abort_threads(
+            lambda info: 'button_id' in info and info['button_id'] == button_id)
         if stopped_count > 0:
             self.update_run_info(f'<{button_name}> 已发送中止请求，请等待')
+        else:
+            self.update_run_info(f'<{button_name}> 没有正在执行的指令', 'WARNING')
 
     def _delete_button_internal(self, button_id):
         """内部删除按钮（不弹确认框），供删除分组调用"""
@@ -3158,9 +3124,6 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
 
     # ==================== 分组批量操作 ====================
 
-    # 批量执行时跳过的类型
-    SKIP_BATCH_TYPES = {'发送命令并接收回显', '资源监控', '弱网', '服务器检查', '记事本'}
-
     def select_all_in_group(self, group_name):
         """切换分组内所有按钮的勾选状态"""
         if group_name not in self._groups:
@@ -3190,7 +3153,7 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
         executable = []
         for bid in to_execute:
             cmd_type = self.sc_buttons[bid]['config']['指令类型']
-            if cmd_type in self.SKIP_BATCH_TYPES:
+            if cmd_type in NON_BATCH_COMMAND_TYPES:
                 skipped.append(bid)
             elif self.sc_buttons[bid]['button'].property('executing'):
                 skipped.append(bid)  # 正在执行的也跳过
@@ -3232,18 +3195,8 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
             return
         group_info = self._groups[group_name]
         button_ids = set(group_info['buttons'])
-        stopped_count = 0
-        for thread_name, thread_info in self.sc_threads.items():
-            if 'button_id' in thread_info and thread_info['button_id'] in button_ids:
-                if 'tool' in thread_info:
-                    if type(thread_info['tool']) == ssh_tools.SSHTools:
-                        if thread_info['tool'].is_connected():
-                            thread_info['tool'].send_command_interactive(chr(3))
-                            thread_info['tool'].transfer_stat = 0
-                            thread_info['tool'].win_tool.transfer_stat = 0
-                    elif type(thread_info['tool']) == windows_tools.WindowsTools:
-                        thread_info['tool'].transfer_stat = 0
-                stopped_count += 1
+        stopped_count = self._abort_threads(
+            lambda info: 'button_id' in info and info['button_id'] in button_ids)
         if stopped_count > 0:
             self.update_run_info(f'分组<{group_name}>已发送{stopped_count}个中止请求，请等待')
         else:

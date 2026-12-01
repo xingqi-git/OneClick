@@ -37,7 +37,7 @@ class SSHTools(object):
         self.channel = None
 
         self.sudo_ok = False
-        self.transfer_stat = 0
+        self.end_transfer()
         self._last_progress = -1
         self.transport = None
         # 连接期探测一次、本连接内不再变化的结果缓存：
@@ -47,6 +47,27 @@ class SSHTools(object):
         self._sftp_client = None   # SFTP 可用时保持打开的客户端
 
         self.win_tool = WindowsTools()
+
+    # ---------- 传输中止状态（唯一读写入口） ----------
+    # transfer_stat 语义：1=传输进行中，0=空闲/已中止。
+    # 统一经下列方法读写，避免散落的裸赋值与"请求中止时漏置 win_tool"的问题。
+    def begin_transfer(self):
+        """标记传输开始"""
+        self.transfer_stat = 1
+
+    def end_transfer(self):
+        """标记传输正常结束（回到空闲）"""
+        self.transfer_stat = 0
+
+    def abort(self):
+        """请求中止当前传输（可跨线程调用）。同时置位本地复制方向的中止标志，
+        使 SSH 与 WindowsTools 两条链路共享同一中止语义"""
+        self.transfer_stat = 0
+        self.win_tool.transfer_stat = 0
+
+    def is_aborted(self):
+        """传输是否已被请求中止（只读检查，供传输循环判断退出）"""
+        return self.transfer_stat == 0
 
     def resolve_work_dir(self, work_dir):
         """校验并规范化服务器临时文件路径（唯一收口点）。
@@ -71,6 +92,12 @@ class SSHTools(object):
         return path.rstrip('/') or '/'
 
     def connect(self, timeout=10):
+        """建立 SSH 连接，并完成连接期的一次性探测。
+
+        副作用：非 root 用户会在服务器上执行一次 `echo 密码 | sudo -S true`，
+        仅用于确认 sudo 可用性（校验密码，不改动任何状态），结果缓存到
+        self.sudo_ok，本连接内不再重复探测。
+        """
         import paramiko
         from scp import SCPClient
         self._paramiko = paramiko
@@ -153,8 +180,7 @@ class SSHTools(object):
             self._sftp_client = None
         self._sftp_ok = False
         if not self.is_connected():
-            self.transfer_stat = 0
-            self.win_tool.transfer_stat = 0
+            self.abort()
             logger.info('ssh断开成功')
             return True
         if self.channel is not None:
@@ -163,8 +189,7 @@ class SSHTools(object):
         if self.ssh is not None:
             self.ssh.close()
             self.ssh = None
-        self.transfer_stat = 0
-        self.win_tool.transfer_stat = 0
+        self.abort()
         logger.info('ssh断开成功')
         return True
 
@@ -462,7 +487,7 @@ class SSHTools(object):
                             'is_dir': 'unknown'
                         }
                         if recursive:
-                            if self.transfer_stat == 0:
+                            if self.is_aborted():
                                 return []
                             self.get_pathtree_info(child_path, path_only=True, recursive=True, tree_list=tree_list)
                         else:
@@ -491,7 +516,7 @@ class SSHTools(object):
 
                     # 递归处理子目录（如果需要）
                     if recursive:
-                        if self.transfer_stat == 0:
+                        if self.is_aborted():
                             return []
                         self.get_pathtree_info(child_path, path_only=False, recursive=True, tree_list=tree_list)
                     else:
@@ -565,7 +590,7 @@ class SSHTools(object):
 
         # 遍历子目录和子文件，应用筛选
         for root, dirs, files in os.walk(source_path):
-            if self.transfer_stat == 0:
+            if self.is_aborted():
                 return dir_list, file_list
             for name in dirs + files:
                 full_path = os.path.join(root, name).replace('\\', '/')
@@ -958,7 +983,7 @@ class SSHTools(object):
         返回：
             成功返回True，失败返回False
         中断支持：
-            self.transfer_stat = 0 时立即中止传输并清理临时文件
+            transfer_stat 为 0（已中止）时立即中止传输并清理临时文件
         """
         if not self.is_connected():
             logger.warning("未连接到服务器，请先连接")
@@ -998,7 +1023,7 @@ class SSHTools(object):
             return False
 
         # 标记传输状态为进行中
-        self.transfer_stat = 1
+        self.begin_transfer()
 
         logger.debug("开始查找符合条件的文件...")
         time_now = time.time()
@@ -1028,14 +1053,14 @@ class SSHTools(object):
             for f in files:
                 all_file_list.append((f, src_path))
 
-            if self.transfer_stat == 0:
+            if self.is_aborted():
                 logger.warning('上传被中止！')
                 return False
 
         # 没有符合条件的项，直接返回
         if not all_dir_list and not all_file_list:
             logger.info(f"上传完成，未上传任何文件，待上传路径无符合条件的项")
-            self.transfer_stat = 0
+            self.end_transfer()
             return True
 
         logger.debug(f"找到{len(all_dir_list)}个目录, {len(all_file_list)}个文件")
@@ -1077,13 +1102,13 @@ class SSHTools(object):
 
         logger.debug("开始创建服务器临时目录")
         for dst_dir in sorted_dirs:
-            if self.transfer_stat == 0:
+            if self.is_aborted():
                 logger.warning('上传被中止！')
                 rm_cmd = f"rm -rf \"{temp_remote_dir}\""
                 stdin, stdout, stderr = self.ssh.exec_command(rm_cmd)
                 stdout.read()
                 stderr.read()
-                self.transfer_stat = 0
+                self.end_transfer()
                 return False
 
             need_create = True
@@ -1155,13 +1180,13 @@ class SSHTools(object):
                 progress_cb('upload', total_sent, total_size, extra)
 
         for f_path, src_root in all_file_list:
-            if self.transfer_stat == 0:
+            if self.is_aborted():
                 logger.warning('上传被中止！')
                 rm_cmd = f"rm -rf \"{temp_remote_dir}\""
                 stdin, stdout, stderr = self.ssh.exec_command(rm_cmd)
                 stdout.read()
                 stderr.read()
-                self.transfer_stat = 0
+                self.end_transfer()
                 return False
 
             up_count += 1
@@ -1183,13 +1208,13 @@ class SSHTools(object):
                         progress_cb('upload', _upload_state['accumulated'], total_size, extra)
                 else:
                     logger.debug(f"大文件上传: {file_size} 字节")
-                    if self.transfer_stat == 0:
+                    if self.is_aborted():
                         logger.warning("上传被中止")
                         rm_cmd = f"rm -rf \"{temp_remote_dir}\""
                         stdin, stdout, stderr = self.ssh.exec_command(rm_cmd)
                         stdout.read()
                         stderr.read()
-                        self.transfer_stat = 0
+                        self.end_transfer()
                         return False
                     self._last_progress = -1
                     self.put_file(f_path, dst_path,
@@ -1247,7 +1272,7 @@ class SSHTools(object):
             stdin, stdout, stderr = self.ssh.exec_command(rm_cmd)
             stdout.read()
             stderr.read()
-            self.transfer_stat = 0
+            self.end_transfer()
             return False
 
         # 清理临时目录
@@ -1258,7 +1283,7 @@ class SSHTools(object):
         logger.debug("临时目录已删除")
 
         logger.debug(f"上传完毕！文件已保存到: {remote_path}")
-        self.transfer_stat = 0
+        self.end_transfer()
         return True
 
     def _filter_remote_source(self, remote_path, mtime_seconds, include_keywords, include_logic,
@@ -1343,7 +1368,7 @@ class SSHTools(object):
         # Python端精细过滤名称（多关键词和/或逻辑）
         if dir_result:
             for line in dir_result.split('\n'):
-                if self.transfer_stat == 0:
+                if self.is_aborted():
                     return dir_list, file_list
                 line = line.strip()
                 if not line or not line.startswith('/'):
@@ -1355,7 +1380,7 @@ class SSHTools(object):
 
         if file_result:
             for line in file_result.split('\n'):
-                if self.transfer_stat == 0:
+                if self.is_aborted():
                     return dir_list, file_list
                 line = line.strip()
                 if not line or not line.startswith('/'):
@@ -1384,7 +1409,7 @@ class SSHTools(object):
             total = len(members)
             failed = []
             for i, m in enumerate(members):
-                if self.transfer_stat == 0:
+                if self.is_aborted():
                     raise TransferAborted("解包被中止")
                 m.name = self._sanitize_member_name(m.name)
                 try:
@@ -1397,49 +1422,9 @@ class SSHTools(object):
             if failed:
                 logger.error(f"解包失败{len(failed)}个条目:\n  " + "\n  ".join(failed))
 
-    def get_files(self, source_items, local_path, work_dir=None, progress_cb=None, pack=False, archive_name=''):
-        """
-        SSH下载文件（支持多源路径，每条独立筛选）
-        流程：服务器端find筛选 -> 跨源重名消歧 -> 服务器端tar打包 -> 单文件下载
-             -> 勾选打包：包即产物落到目的路径；未勾选：本地解包到目的路径后删除中转包
-        性能优化：使用find命令在服务器端完成时间粗筛，Python端完成名称精细过滤；
-        打包后单文件传输（tar不压缩，速度与磁盘拷贝同量级）
-        参数：
-            source_items: 源路径列表，每项为 dict：
-                {
-                    '路径': '远程路径',
-                    '修改时间': '全部'/'最近30分钟'/'最近1小时'/'最近2小时',
-                    '名称包含': {'关键词': [], '逻辑': '和'/'或'},
-                    '名称不包含': {'关键词': [], '逻辑': '和'/'或'}
-                }
-            local_path: 本地目标路径，只能是文件夹
-            work_dir: 服务器端临时文件所在路径，默认为 /home/{username}
-            progress_cb: 可选的进度回调函数 progress_cb(phase, current, total, extra)
-                phase: 'find' | 'pack' | 'download' | 'extract'
-                current/total: 进度数值
-                extra: 附加信息字符串
-            pack: True 时保留打包产物到目的路径（archive_name 为最终文件名）；
-                  False 时下载后自动解包到目的路径（历史行为）
-            archive_name: pack=True 时的包文件名（调用方已渲染占位符并校验合法字符）
-        返回：
-            成功返回True，失败返回False
-        中断支持：
-            self.transfer_stat = 0 时立即中止传输并清理临时文件
-        """
-        if not self.is_connected():
-            logger.warning("未连接到服务器，请先连接")
-            return False
-
-        local_path = local_path.replace('\\', '/').rstrip('/')
-
-        if not os.path.exists(local_path) or not os.path.isdir(local_path):
-            logger.error(f"下载失败，本地路径不存在或不是文件夹: {local_path}")
-            return False
-
-        if pack and not str(archive_name or '').strip():
-            logger.error("打包下载失败：包文件名为空")
-            return False
-
+    def _collect_remote_entries(self, source_items, server_now, sudo_prefix, progress_cb):
+        """筛选所有源路径，返回 (all_file_list, all_dir_list, direct_copy_dirs)。
+        列表项为 (路径, 源根路径, 源序号)；传输被中止时返回 (None, None, None)"""
         # 修改时间映射（秒）
         mtime_dic = {
             "全部": float('inf'),
@@ -1450,47 +1435,6 @@ class SSHTools(object):
             "最近1月": 2592000,
             "最近1年": 31536000
         }
-
-        # 构造sudo前缀（连接期已探测 sudo 能力）：
-        # - 有 sudo：全程提权，可读任意路径（历史行为）
-        # - 无 sudo：全程不提权，能下多少下多少；find/tar 对无权限内容报错但
-        #   继续处理其余条目，最终在 tar_errors 中逐项报告（部分成功语义）
-        if self.username != 'root' and self.sudo_ok:
-            sudo_prefix = f"echo {self.password} | sudo -S "
-        else:
-            if self.username != 'root':
-                logger.info("当前用户无sudo权限，仅下载有读取权限的文件")
-            sudo_prefix = ""
-
-        # 校验所有源路径是否存在
-        for item in source_items:
-            path = item['路径'].replace('\\', '/').rstrip('/')
-            check_cmd = f"{sudo_prefix}bash -c 'test -e \"{path}\" && echo exists || echo not exists'"
-            stdin, stdout, stderr = self.ssh.exec_command(check_cmd)
-            check_result = stdout.read().decode('utf-8').strip()
-            stderr.read()
-            exit_status = stdout.channel.recv_exit_status()
-            if exit_status != 0 or 'not exists' in check_result:
-                logger.error(f"下载失败，远程路径不存在: {path}")
-                return False
-
-        # 标记传输状态为进行中
-        self.transfer_stat = 1
-
-        # 获取服务器当前时间戳
-        time_cmd = "date +%s"
-        stdin, stdout, stderr = self.ssh.exec_command(time_cmd)
-        server_now = stdout.read().decode('utf-8').strip()
-        stderr.read()
-
-        # 生成毫秒级本地时间戳，用于临时文件命名，避免重名
-        local_timestamp_ms = f"{int(time.time() * 1000)}"
-
-        # 服务器端打包文件与条目列表文件的所在目录（校验/规范化，非法路径回退家目录）
-        base_dir = self.resolve_work_dir(work_dir)
-        remote_tar_path = f"{base_dir}/OneClick_temp{local_timestamp_ms}.tar"
-
-        logger.debug("开始查找符合条件的文件...")
 
         # 多源路径合并后的文件/目录列表，每项带源根路径与源序号，
         # 源根用于计算相对路径，源序号用于跨源重名消歧
@@ -1535,15 +1479,8 @@ class SSHTools(object):
             for f in files:
                 all_file_list.append((f, src_path, src_idx))
 
-            if self.transfer_stat == 0:
-                logger.warning('下载被中止！')
-                return False
-
-        # 没有符合条件的项，直接返回
-        if not all_dir_list and not all_file_list and not direct_copy_dirs:
-            logger.info("下载完成，未下载任何文件，待下载路径无符合条件的项")
-            self.transfer_stat = 0
-            return True
+            if self.is_aborted():
+                return None, None, None
 
         # 统计直接复制目录的文件总数
         direct_copy_file_count = 0
@@ -1565,10 +1502,14 @@ class SSHTools(object):
             else:
                 progress_cb('find', 0, total_files, f'找到{total_files}个文件')
 
-        # ---- 组装打包条目：相对路径 + 跨源重名消歧 ----
-        # 每条源以自己的父目录为基准计算相对路径（与历史落盘结构一致）。
-        # 不同源路径算出相同相对路径时（如 /root/abc 与 /home/abc 都算出 'abc'），
-        # 后到的源加 "{源序号}_" 前缀消歧，避免打包落盘时静默覆盖/嵌套错乱
+        return all_file_list, all_dir_list, direct_copy_dirs
+
+    @staticmethod
+    def _build_grouped_entries(all_dir_list, all_file_list, direct_copy_dirs):
+        """按"源父目录 -> 相对条目列表"组装打包条目，返回 {源父目录: [相对条目, ...]}。
+        每条源以自己的父目录为基准计算相对路径（与历史落盘结构一致）；
+        不同源算出相同相对路径时（如 /root/abc 与 /home/abc 都算出 'abc'），
+        后到的源加 "{源序号}_" 前缀消歧，避免打包落盘时静默覆盖/嵌套错乱"""
         grouped_entries = {}  # 源父目录 -> [相对条目, ...]（按出现顺序）
         rel_owner = {}        # 相对条目 -> 首个占用的源序号
 
@@ -1602,12 +1543,11 @@ class SSHTools(object):
             src_parent = os.path.dirname(src_root)
             _claim_rel(src_parent, dir_path.replace(src_parent, '', 1).lstrip('/'), src_idx)
 
-        if not grouped_entries:
-            logger.info("下载完成，未下载任何文件，待下载路径无符合条件的项")
-            self.transfer_stat = 0
-            return True
+        return grouped_entries
 
-        # ---- 写条目列表文件（本地生成，经统一传输入口上传，避免超长命令行）----
+    def _upload_entry_lists(self, grouped_entries, base_dir, local_timestamp_ms):
+        """本地生成 tar 条目列表文件并上传到服务器，返回远端列表文件路径列表；
+        上传失败返回 None"""
         local_list_paths = []
         remote_list_paths = []
         try:
@@ -1628,29 +1568,29 @@ class SSHTools(object):
                     os.remove(p)
                 except OSError:
                     pass
-            self.transfer_stat = 0
-            return False
+            return None
+        return remote_list_paths
 
-        def _cleanup_remote_artifacts():
-            """清理远端包与列表文件（普通用户经 sudo，root 直连直接删）"""
-            quoted = ' '.join(f'"{p}"' for p in [remote_tar_path] + remote_list_paths)
-            try:
-                stdin, stdout, stderr = self.ssh.exec_command(f"{sudo_prefix}rm -f {quoted}")
-                stdout.read()
-                stderr.read()
-            except Exception:
-                pass
+    def _cleanup_remote_artifacts(self, remote_tar_path, remote_list_paths, sudo_prefix):
+        """清理远端包与列表文件（普通用户经 sudo，root 直连直接删）"""
+        quoted = ' '.join(f'"{p}"' for p in [remote_tar_path] + remote_list_paths)
+        try:
+            stdin, stdout, stderr = self.ssh.exec_command(f"{sudo_prefix}rm -f {quoted}")
+            stdout.read()
+            stderr.read()
+        except Exception:
+            pass
 
-        # ---- 服务器端打包（tar 不压缩，速度与磁盘拷贝同量级）----
+    def _remote_pack(self, grouped_entries, remote_list_paths, sudo_prefix, remote_tar_path, progress_cb):
+        """服务器端 tar 打包（不压缩）。返回 (包大小字节, 打包错误明细)；
+        包无效或传输被中止时大小为 0"""
         if progress_cb:
             progress_cb('pack', 0, 0, '服务器端打包中...')
         tar_errors = []
         for g, (src_parent, rels) in enumerate(grouped_entries.items()):
-            if self.transfer_stat == 0:
+            if self.is_aborted():
                 logger.warning('下载被中止！')
-                _cleanup_remote_artifacts()
-                self.transfer_stat = 0
-                return False
+                return 0, tar_errors
             # 首组建包，后续组追加（追加要求包未压缩）
             # 注意：items() 的第二个值是 rels 列表，列表文件路径取 remote_list_paths[g]
             remote_list = remote_list_paths[g]
@@ -1693,17 +1633,18 @@ class SSHTools(object):
                     logger.error(f"打包诊断[组{g}]:\n{diag}")
                 except Exception:
                     pass
-            _cleanup_remote_artifacts()
-            self.transfer_stat = 0
-            return False
+            return 0, tar_errors
         if tar_errors:
             # 个别源打包失败但包已生成：列出明细继续下载其余内容（与历史逐文件容错语义一致）
             logger.error("以下源路径打包出错（已跳过）:\n  " + "\n  ".join(tar_errors))
         if progress_cb:
             progress_cb('pack', 1, 1, f'打包完成 ({tar_size / 1048576:.1f}MB)')
         logger.debug(f"打包完成，大小: {tar_size / 1048576:.2f} M")
+        return tar_size, tar_errors
 
-        # ---- 单文件下载 ----
+    def _download_and_process(self, remote_tar_path, remote_list_paths, local_path,
+                              pack, archive_name, tar_size, progress_cb, sudo_prefix):
+        """下载包并按 pack 语义落包或本地解包，最后清理远端临时文件。返回是否成功"""
         tar_basename = os.path.basename(remote_tar_path)
         if pack:
             local_target = os.path.join(local_path, archive_name)
@@ -1711,11 +1652,11 @@ class SSHTools(object):
             local_target = os.path.join(local_path, tar_basename)
 
         try:
-            if self.transfer_stat == 0:
+            if self.is_aborted():
                 raise TransferAborted("下载被中止")
 
             def _dl_progress(name, size, sent):
-                if self.transfer_stat == 0:
+                if self.is_aborted():
                     raise TransferAborted("下载被中止")
                 self._print_progress(sent, tar_size)
                 if progress_cb:
@@ -1727,23 +1668,23 @@ class SSHTools(object):
                 progress_cb('download', tar_size, tar_size, '')
         except TransferAborted:
             logger.warning('下载被中止！')
-            _cleanup_remote_artifacts()
+            self._cleanup_remote_artifacts(remote_tar_path, remote_list_paths, sudo_prefix)
             try:
                 if os.path.exists(local_target):
                     os.remove(local_target)
             except OSError:
                 pass
-            self.transfer_stat = 0
+            self.end_transfer()
             return False
         except Exception as e:
             logger.error(f"\n下载失败: {e}")
-            _cleanup_remote_artifacts()
+            self._cleanup_remote_artifacts(remote_tar_path, remote_list_paths, sudo_prefix)
             try:
                 if os.path.exists(local_target):
                     os.remove(local_target)
             except OSError:
                 pass
-            self.transfer_stat = 0
+            self.end_transfer()
             return False
 
         # ---- 本地处理：落包 or 解包 ----
@@ -1760,7 +1701,7 @@ class SSHTools(object):
                     os.remove(local_target)
                 except OSError:
                     pass
-                self.transfer_stat = 0
+                self.end_transfer()
                 return False
             except Exception as e:
                 logger.error(f"解包失败: {e}")
@@ -1768,7 +1709,7 @@ class SSHTools(object):
                     os.remove(local_target)
                 except OSError:
                     pass
-                self.transfer_stat = 0
+                self.end_transfer()
                 return False
             # 解包完成，删除中转包
             try:
@@ -1777,12 +1718,136 @@ class SSHTools(object):
                 pass
 
         # ---- 清理远端临时文件 ----
-        _cleanup_remote_artifacts()
+        self._cleanup_remote_artifacts(remote_tar_path, remote_list_paths, sudo_prefix)
         logger.debug("远程临时文件已删除")
 
         logger.debug(f"下载完毕！文件已保存到: {local_path}")
-        self.transfer_stat = 0
+        self.end_transfer()
         return True
+
+    def get_files(self, source_items, local_path, work_dir=None, progress_cb=None, pack=False, archive_name=''):
+        """
+        SSH下载文件（支持多源路径，每条独立筛选）
+        流程：服务器端find筛选 -> 跨源重名消歧 -> 服务器端tar打包 -> 单文件下载
+             -> 勾选打包：包即产物落到目的路径；未勾选：本地解包到目的路径后删除中转包
+        性能优化：使用find命令在服务器端完成时间粗筛，Python端完成名称精细过滤；
+        打包后单文件传输（tar不压缩，速度与磁盘拷贝同量级）
+        参数：
+            source_items: 源路径列表，每项为 dict：
+                {
+                    '路径': '远程路径',
+                    '修改时间': '全部'/'最近30分钟'/'最近1小时'/'最近2小时',
+                    '名称包含': {'关键词': [], '逻辑': '和'/'或'},
+                    '名称不包含': {'关键词': [], '逻辑': '和'/'或'}
+                }
+            local_path: 本地目标路径，只能是文件夹
+            work_dir: 服务器端临时文件所在路径，默认为 /home/{username}
+            progress_cb: 可选的进度回调函数 progress_cb(phase, current, total, extra)
+                phase: 'find' | 'pack' | 'download' | 'extract'
+                current/total: 进度数值
+                extra: 附加信息字符串
+            pack: True 时保留打包产物到目的路径（archive_name 为最终文件名）；
+                  False 时下载后自动解包到目的路径（历史行为）
+            archive_name: pack=True 时的包文件名（调用方已渲染占位符并校验合法字符）
+        返回：
+            成功返回True，失败返回False
+        中断支持：
+            transfer_stat 为 0（已中止）时立即中止传输并清理临时文件
+        """
+        if not self.is_connected():
+            logger.warning("未连接到服务器，请先连接")
+            return False
+
+        local_path = local_path.replace('\\', '/').rstrip('/')
+
+        if not os.path.exists(local_path) or not os.path.isdir(local_path):
+            logger.error(f"下载失败，本地路径不存在或不是文件夹: {local_path}")
+            return False
+
+        if pack and not str(archive_name or '').strip():
+            logger.error("打包下载失败：包文件名为空")
+            return False
+
+        # 构造sudo前缀（连接期已探测 sudo 能力）：
+        # - 有 sudo：全程提权，可读任意路径（历史行为）
+        # - 无 sudo：全程不提权，能下多少下多少；find/tar 对无权限内容报错但
+        #   继续处理其余条目，最终在 tar_errors 中逐项报告（部分成功语义）
+        if self.username != 'root' and self.sudo_ok:
+            sudo_prefix = f"echo {self.password} | sudo -S "
+        else:
+            if self.username != 'root':
+                logger.info("当前用户无sudo权限，仅下载有读取权限的文件")
+            sudo_prefix = ""
+
+        # 校验所有源路径是否存在
+        for item in source_items:
+            path = item['路径'].replace('\\', '/').rstrip('/')
+            check_cmd = f"{sudo_prefix}bash -c 'test -e \"{path}\" && echo exists || echo not exists'"
+            stdin, stdout, stderr = self.ssh.exec_command(check_cmd)
+            check_result = stdout.read().decode('utf-8').strip()
+            stderr.read()
+            exit_status = stdout.channel.recv_exit_status()
+            if exit_status != 0 or 'not exists' in check_result:
+                logger.error(f"下载失败，远程路径不存在: {path}")
+                return False
+
+        # 标记传输状态为进行中
+        self.begin_transfer()
+
+        # 获取服务器当前时间戳
+        time_cmd = "date +%s"
+        stdin, stdout, stderr = self.ssh.exec_command(time_cmd)
+        server_now = stdout.read().decode('utf-8').strip()
+        stderr.read()
+
+        # 生成毫秒级本地时间戳，用于临时文件命名，避免重名
+        local_timestamp_ms = f"{int(time.time() * 1000)}"
+
+        # 服务器端打包文件与条目列表文件的所在目录（校验/规范化，非法路径回退家目录）
+        base_dir = self.resolve_work_dir(work_dir)
+        remote_tar_path = f"{base_dir}/OneClick_temp{local_timestamp_ms}.tar"
+
+        logger.debug("开始查找符合条件的文件...")
+
+        all_file_list, all_dir_list, direct_copy_dirs = self._collect_remote_entries(
+            source_items, server_now, sudo_prefix, progress_cb)
+        if all_file_list is None:
+            logger.warning('下载被中止！')
+            self.end_transfer()
+            return False
+
+        # 没有符合条件的项，直接返回
+        if not all_dir_list and not all_file_list and not direct_copy_dirs:
+            logger.info("下载完成，未下载任何文件，待下载路径无符合条件的项")
+            self.end_transfer()
+            return True
+
+        grouped_entries = self._build_grouped_entries(
+            all_dir_list, all_file_list, direct_copy_dirs)
+
+        if not grouped_entries:
+            logger.info("下载完成，未下载任何文件，待下载路径无符合条件的项")
+            self.end_transfer()
+            return True
+
+        remote_list_paths = self._upload_entry_lists(
+            grouped_entries, base_dir, local_timestamp_ms)
+        if remote_list_paths is None:
+            self.end_transfer()
+            return False
+
+        # ---- 服务器端打包（tar 不压缩，速度与磁盘拷贝同量级）----
+        tar_size, _ = self._remote_pack(
+            grouped_entries, remote_list_paths, sudo_prefix, remote_tar_path, progress_cb)
+        if tar_size <= 0:
+            self._cleanup_remote_artifacts(remote_tar_path, remote_list_paths, sudo_prefix)
+            self.end_transfer()
+            return False
+
+        # ---- 下载 + 落包/解包 + 清理远端临时文件 ----
+        return self._download_and_process(
+            remote_tar_path, remote_list_paths, local_path, pack, archive_name,
+            tar_size, progress_cb, sudo_prefix)
 
     def _print_progress(self, sent, total):
         """
@@ -1793,7 +1858,7 @@ class SSHTools(object):
         异常：
             当self.transfer_stat为0时抛出异常，用于中断传输
         """
-        if self.transfer_stat == 0:
+        if self.is_aborted():
             raise TransferAborted("传输被中止")
         if total <= 0:
             return

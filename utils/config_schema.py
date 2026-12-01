@@ -18,6 +18,9 @@ from utils.logger import get_logger
 
 logger = get_logger("config_schema")
 
+# 批量执行时跳过的指令类型（这些类型不具备批量执行语义）
+NON_BATCH_COMMAND_TYPES = ('发送命令并接收回显', '资源监控', '弱网', '服务器检查', '记事本')
+
 # SSH 类按钮（发送命令/发送文件/获取文件/资源监控/弱网）共有的键
 _SSH_KEYS = {
     'IP': '',

@@ -11,6 +11,19 @@ class WindowsTools(object):
     def __init__(self):
         self.transfer_stat = 0
 
+    # ---------- 传输中止状态（唯一读写入口，与 SSHTools 保持同一语义） ----------
+    def begin_transfer(self):
+        self.transfer_stat = 1
+
+    def end_transfer(self):
+        self.transfer_stat = 0
+
+    def abort(self):
+        self.transfer_stat = 0
+
+    def is_aborted(self):
+        return self.transfer_stat == 0
+
     def _match_filename(self, name, include_keywords, include_logic, exclude_keywords, exclude_logic):
         """
         判断文件名是否符合包含/不包含筛选条件
@@ -69,7 +82,7 @@ class WindowsTools(object):
 
         # 遍历子目录和子文件，应用筛选
         for root, dirs, files in os.walk(source_path):
-            if self.transfer_stat == 0:
+            if self.is_aborted():
                 return dir_list, file_list
             for name in dirs + files:
                 full_path = os.path.join(root, name).replace('\\', '/')
@@ -122,7 +135,7 @@ class WindowsTools(object):
             logger.error(f"复制失败，目的路径不存在: {target_path}")
             return False
 
-        self.transfer_stat = 1
+        self.begin_transfer()
         time_now = time.time()
 
         # 逐条源路径筛选，收集所有目录和文件
@@ -131,7 +144,7 @@ class WindowsTools(object):
         source_roots = {}  # file/dir path -> source root (用于计算相对路径)
 
         for item in source_items:
-            if self.transfer_stat == 0:
+            if self.is_aborted():
                 logger.warning('复制被中止！')
                 return False
 
@@ -161,7 +174,7 @@ class WindowsTools(object):
         # 没有符合条件的项，直接返回
         if not all_dir_list and not all_file_list:
             logger.info(f"复制完成，未复制任何文件，无符合条件的项")
-            self.transfer_stat = 0
+            self.end_transfer()
             if progress_cb:
                 progress_cb('find', 0, 0, '找到0个文件')
             return True
@@ -191,7 +204,7 @@ class WindowsTools(object):
 
         logger.debug(f"开始创建目录")
         for dst_dir in sorted_dirs:
-            if self.transfer_stat == 0:
+            if self.is_aborted():
                 logger.warning('复制被中止！')
                 return False
 
@@ -226,7 +239,7 @@ class WindowsTools(object):
                 file_sizes[f_path] = 0
 
         for f_path in all_file_list:
-            if self.transfer_stat == 0:
+            if self.is_aborted():
                 logger.warning('复制被中止！')
                 return False
 
@@ -265,7 +278,7 @@ class WindowsTools(object):
             progress_cb('copy', 100, file_count,
                         f'总进度100% (共{total_mb:.1f}MB)  文件{file_count}/{file_count}: {last_name} 100%')
 
-        self.transfer_stat = 0
+        self.end_transfer()
         return True
 
     def clean_empty_dir(self, path, f_name=''):

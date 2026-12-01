@@ -1,8 +1,22 @@
 # 技术决策记录
 
+## 2026-11 P0 重构三项（transfer_stat 收口 / 线程登记统一 / get_files 拆分）
+- **transfer_stat 收口**：SSHTools 与 WindowsTools 各新增 `begin_transfer()/end_transfer()/abort()/is_aborted()` 作为唯一读写入口。语义不变（1=传输中，0=空闲兼已中止）；`abort()` 额外同步置 `win_tool.transfer_stat=0`，修掉"请求中止时漏置本地复制标志"的隐患。全文件裸赋值/裸比较清零，disconnect 两处合并为 `abort()`。
+- **线程登记统一（方案下调）**：原报告建议独立 ThreadManager 类，实际扫描到 sc_threads 访问点约 100 处（MainWindowLogic 40 / resource_monitor_dialog 50 / weak_net_dialog 5），全量换类改动面过大且无真机验证。改为在 MainWindowLogic 内加三个方法 `_register_thread(thread, worker, **extra)`（返回 sc_thread_N，value={'thread','worker'}+extra）、`_unregister_thread(name)`（幂等 pop）、`_abort_threads(predicate)`（SSHTools 先 Ctrl+C 再 abort，WindowsTools 直接 abort，返回命中数）；只替换 MainWindowLogic 内 10 处注册/10 处注销与 2 处中止点，`stop_single_button`/`stop_all_in_group` 收敛为一行调用。resource_monitor_dialog / weak_net_dialog 仍直接操作同一字典与 thread_count（兼容，未改）。
+- **get_files 拆分**：主函数只做流程编排（前置校验 → sudo 前缀 → 源存在性 → begin_transfer → 时间戳/base_dir），其余拆为 6 个私有方法：`_collect_remote_entries`（find 筛选+整目录直传判定+进度，含 mtime_dic）、`_build_grouped_entries`（相对路径+跨源重名消歧，staticmethod）、`_upload_entry_lists`（本地生成列表文件并经 put_file 上传）、`_cleanup_remote_artifacts`（闭包提升为实例方法，带参）、`_remote_pack`（tar -cf/-rf + chmod + du + 失败诊断，返回 (大小, 错误明细)，中止或无效包返回 0）、`_download_and_process`（get_file + 落包/解包 + 清理 + end_transfer，返回 bool）。所有 return False 前的"清理远端 + end_transfer"行为保持一致。
+- 验证：三文件 py_compile + import 通过；两轮冒烟脚本通过（transfer_stat 语义/abort 幂等/注册注销中止/分组条目/tar 命令参数/下载异常回滚）。**待真机回归**：打包下载、中止、文件浏览器下载。
+
 ## 2026-11 获取文件打包：默认包名纠偏为 .tar（内容不压缩，禁止 .tar.gz 名不副实）
 - 服务器端 tar -cf 无压缩（见下条），但旧默认包名 `当前时间_IP.tar.gz` 会让解压工具按 gzip 解纯 tar 而报错。
-- 默认值改 `当前时间_IP.tar`（config_schema/get_files_dialog placeholder/create_sc fallback）；渲染精确串匹配**同时接受新旧两个默认串**，统一落为 `{时间}-{IP}.tar`——老配置存着旧串无需迁移自动纠偏；edit_sc 回显把两个默认串都显示为空走 placeholder。
+- 默认值改 `当前时间_IP.tar`（config_schema / get_files_dialog placeholder / create_sc fallback），渲染精确匹配默认串落为 `{时间}-{IP}.tar`。**不写任何旧串兼容/迁移**（用户 2026-12-01 明确要求，见 conventions.md）：老配置里的旧字面量不再纠偏，重存按钮即可。
+
+## 2026-12-01 P1 三项（对话框去重 / 常量收口 / connect 副作用说明）
+- **获取文件与发送文件对话框去重**：两者源路径列表、筛选条件编辑区、服务器下拉联动是逐行复制的两份。新增 `dialogs/source_list_dialog_mixin.py`（`SourceListDialogMixin`），共享 `_load_server_list/select_server/_on_ip_changed/_on_username_changed/_rebuild_filter_frame/_move_filter_frame_into_grid/_refresh_filter_title/_update_item_display/_refresh_all_item_numbers/_add_source_item/_on_del_source/_on_source_selected/_on_filter_changed/reset`；差异留在各自类：添加入口、`_reset_target()`（目的路径控件）、`create_sc/edit_sc`。两文件合计减约 500 行。**copy_files_dialog 未并入**：其筛选区结构确实不同，保留自有实现。
+- **报告与实际不符的两条**（P1-4 前半 / P1-5 前半）：11 个 `UI/*.py` 全部被对应对话框继承，不存在"两套平行 UI 源"或孤儿文件；项目内也**没有 IP/端口校验正则**（根本未做校验），因此不新建无人调用的校验函数。
+- **真正重复的校验**：Windows 文件名非法字符正则 `[\\/:*?"<>|]` 出现在 MainWindowLogic 与 get_files_dialog 两处 → 新建 `utils/validators.py` 的 `has_invalid_filename_chars()` 收口，两处 `import re` 一并移除。
+- **批量跳过类型**：`MainWindowLogic.SKIP_BATCH_TYPES` 上移到 `config_schema.NON_BATCH_COMMAND_TYPES`。未改枚举：指令类型在配置里是字符串，转枚举会在每个配置边界加映射，收益为零。
+- **monitor_scripts.py 不做 base64（P1-6 否决）**：base64 会让 1105 行 shell 变成不可读字符串，占位符仍要替换，漏改风险没消除，调试与 diff 全废。现状只有 4 个占位符（SAMPLE_FREQ/OUTPUT_DIR/TARGET_PROCS/MAX_DURATION），且用 `str.replace` 而非 `str.format`，不存在双花括号问题。若要进一步简化，方向是脚本改走命令行参数、取消占位符替换。
+- **connect() 补 docstring**：写明非 root 会执行一次 `echo 密码 | sudo -S true` 的副作用。遗留风险（未改，待确认）：密码经 shell 拼接，含特殊字符时探测结果不可靠，值也可能出现在服务器进程参数里；稳妥做法是改用 stdin 写入密码。
 
 ## 2026-11 sudo 能力连接期探测 + 传输按权限分层（sudo_ok 体系）
 - **连接期探测**：`SSHTools.connect()` 末尾执行 `echo 密码 | sudo -S true` 一次（root 直连直接 sudo_ok=True），退出码 0=有权限 / 127=无 sudo 命令 / 其他=无 sudoers 权限，结果缓存 `self.sudo_ok`，与 `_sftp_ok` 成对的连接期状态；本连接内不重探。
