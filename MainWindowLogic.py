@@ -2342,8 +2342,9 @@ class MainWindowLogic(QMainWindow, MainWindow.Ui_MainWindow):
         # 不主动断开的话会话会在后台继续跑、按钮一直灰着。关标签即断开它的 SSH，
         # worker 的回显循环检测到断开后自行退出，按钮恢复、线程清理走原有流程
         thread_name = conn.get('sc_thread')
-        if thread_name and thread_name in self.sc_threads:
-            echo_tool = self.sc_threads[thread_name].get('tool')
+        thread_info = self.sc_threads.get(thread_name) if thread_name else None
+        if thread_info:
+            echo_tool = thread_info.get('tool')
             if echo_tool is not None:
                 try:
                     if echo_tool.is_connected():

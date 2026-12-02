@@ -1,5 +1,11 @@
 # 踩坑记录（错误现象 → 根因 → 修法）
 
+## uid→用户名解析依赖服务器 id 命令不可靠（2026-12-01，32位红帽真机）
+- 现象：某 32 位红帽 root 登录，文件浏览器"拥有者"列全显示 0。
+- 根因：SFTP 后端用 `id -un <uid>` 批量解析用户名，该机器的 id 命令失灵（`id -un 0` 输出 "0"），失败被 `except: pass` 静默吞掉后回退裸数字；/root 下文件 uid 全 0 → 全显示 "0"。MobaXterm 正常是因为它读 SFTP longname（sshd 内部 ls -l 文本，libc 解析，不经 id 命令）。
+- 修法：解析改三级链——`attr.longname` 第3列优先（paramiko listdir_attr 原样保留该字段）→ `id -un` 兜底（兼容 NSS/LDAP）→ 数字回退；仅认非纯数字用户名防脏数据。
+- 教训：①远端元数据解析优先用协议自带的 longname/find %u（sshd 自身 getpwuid 来源），别绕道独立命令行工具（id 等），老系统工具链不可信；②exec 后端 `find -printf %u` 本就输出用户名，此坑仅存在于 SFTP 后端；③"失败回退数字"型设计 + `except: pass` 会让环境问题伪装成数据问题，回退链要有多级且各来源独立。
+
 ## 筛选下载全量打包：源目录壳条目进了 tar -T 列表（2026-11-26 真机）
 - 现象：源路径 /var/log + 名称包含 dnf，实际整个 /var/log 全下载。
 - 根因：_filter_remote_source 无条件把源目录本身放进 dir_list（历史行为，旧 cp 流程里壳只提供目录结构、不参与复制，从不暴露）；新 tar -T 打包把壳条目一并塞进列表，tar 对目录条目会**递归归档整个目录**，覆盖了文件条目筛选 → 全量打包。
@@ -22,6 +28,15 @@
 - 根因：打包循环 `for g, (src_parent, remote_list) in grouped_entries.items()`——items() 的 value 是 **rels 列表**不是列表文件路径，`-T` 参数变成 Python list 的 repr 字符串 `['Monitor']`。列表文件路径在平行列表 `remote_list_paths[g]` 里。
 - 修法：解包变量改名 rels，循环内 `remote_list = remote_list_paths[g]`；诊断循环同步修。
 - **教训：mock 冒烟必须校验命令语义**（如 -T 参数须在已上传文件集合里），只断言退出码会放过参数错位；"list 的 repr 当路径"这类 bug 编译期零告警。
+
+## find -name 下推筛选必须按字面量转义通配符（2026-12-01）
+- 现象（预防）：把用户关键词直接拼成 `-name "*关键词*"` 时，关键词含 `* ? [` 会被 find 当通配符，`[` 甚至让模式匹配失败 → 精筛本应命中的文件在服务器端就被漏掉（下推只能过筛不能漏筛）。
+- 修法：`_find_name_pattern` 先把 `\ * ? [ ]` 转义成字面量，再按 shell 双引号规则转义 `\ " $ \``；Python 端精筛保留，双保险。
+- 教训：任何"把条件下推到远端命令"的改动，都要先确认下推谓词是精筛谓词的**超集**，转义必须按远端工具（find/shell）两层分别处理。
+
+## 线程 finished 回调里用共享属性取线程名会误伤新线程（2026-12-01）
+- 现象（预防）：`on_thread_finished` 里 `pop(self.work_thread_id)` 再置 None；若用户在旧线程结束前又启动一次，旧回调会把**新**线程的 id 置空，新线程从此无法被中止/清理。
+- 修法：注册时把返回的线程名存到闭包局部变量，回调只用局部变量注销，`if self.xxx_id == 局部名: self.xxx_id = None` 才置空；注销用幂等 `pop(name, None)`。
 
 ## Python 闭包 UnboundLocalError（资源监控上传脚本失败）
 - 现象：开始监控报 `local variable 'user_path' referenced before assignment`。

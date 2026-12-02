@@ -27,6 +27,32 @@ def _sh_quote(s):
     return "'" + str(s).replace("'", "'\\''") + "'"
 
 
+def _find_name_pattern(keyword):
+    """关键词 → find -name 通配符模式（"*关键词*"，按字面量匹配）。
+    find 的 * ? [ ] 需转义成字面量，再按 shell 双引号规则转义反斜杠/引号/$/`"""
+    literal = re.sub(r'([\\*?\[\]])', r'\\\1', str(keyword))
+    escaped = (literal.replace('\\', '\\\\')
+                      .replace('"', '\\"')
+                      .replace('$', '\\$')
+                      .replace('`', '\\`'))
+    return f'"*{escaped}*"'
+
+
+def _find_name_expr(include_keywords, include_logic, exclude_keywords):
+    """名称条件 → find 测试表达式（服务器端粗筛用，Python 端精筛兜底保证结果一致）。
+    包含'和'=全部命中，包含'或'=任一命中；不包含=每个关键词都不得命中"""
+    parts = []
+    if include_keywords:
+        names = [f'-name {_find_name_pattern(kw)}' for kw in include_keywords]
+        if include_logic == '和':
+            parts.extend(names)
+        else:
+            parts.append('\\( ' + ' -o '.join(names) + ' \\)')
+    for kw in exclude_keywords:
+        parts.append(f'! -name {_find_name_pattern(kw)}')
+    return ' '.join(parts)
+
+
 class SSHTools(object):
     def __init__(self):
         self.ip = None
@@ -751,9 +777,21 @@ class SSHTools(object):
 
     def _build_entries_from_attrs(self, attrs):
         """SFTPAttributes 列表 → RemoteEntry 列表。
-        权限串由 st_mode 计算；拥有者名由 uid 经一次 exec 批量解析（失败回退数字 uid）。"""
+        权限串由 st_mode 计算；拥有者名优先取 SFTP longname（服务端 ls -l 文本，
+        由 sshd 内部解析，老系统 id 命令失效时也能正确显示），
+        longname 缺失时经一次 exec 批量解析，最终回退数字 uid。"""
         owner_map = {}
-        uids = sorted({a.st_uid for a in attrs if getattr(a, 'st_uid', None) is not None})
+        # 第一级：longname 第 3 列即拥有者（权限 链接数 拥有者 组 大小 ...）
+        for a in attrs:
+            uid = getattr(a, 'st_uid', None)
+            if uid is None or uid in owner_map:
+                continue
+            parts = (getattr(a, 'longname', '') or '').split()
+            if len(parts) >= 4 and not parts[2].isdigit():
+                owner_map[uid] = parts[2]
+        # 第二级：longname 未覆盖的 uid 经一次 exec 批量解析（失败回退数字 uid）
+        uids = sorted({a.st_uid for a in attrs
+                       if getattr(a, 'st_uid', None) is not None and a.st_uid not in owner_map})
         if uids:
             try:
                 cmd = ';'.join(f"id -un {u} 2>/dev/null || echo {u}" for u in uids)
@@ -770,7 +808,8 @@ class SSHTools(object):
                 perm = stat.filemode(a.st_mode or 0)
             except Exception:
                 perm = ''
-            owner = owner_map.get(getattr(a, 'st_uid', None), str(getattr(a, 'st_uid', '')))
+            uid = getattr(a, 'st_uid', None)
+            owner = owner_map.get(uid, '') if uid is None else owner_map.get(uid, str(uid))
             entries.append(RemoteEntry(a.filename, a.st_mode, a.st_size or 0,
                                        a.st_mtime or 0.0, owner, perm))
         return entries
@@ -1294,7 +1333,7 @@ class SSHTools(object):
         - 如果源路径是文件，不参与筛选，直接加入 file_list
         - 如果源路径是文件夹，文件夹本身不参与筛选（总是加入 dir_list），
           其下的子目录和子文件才参与筛选
-        - 服务器端先用 find + mmin + 第一个关键词粗筛，Python端再精细过滤名称
+        - 服务器端用 find 完成时间与名称粗筛，Python端再精细过滤名称（兜底，保证结果一致）
         """
         dir_list = []
         file_list = []
@@ -1321,31 +1360,19 @@ class SSHTools(object):
         # 源路径是文件夹，文件夹本身直接加入目录列表
         dir_list.append(remote_path)
 
-        # 计算mmin（分钟）
+        # 粗筛策略：名称条件（包含组按和/或组合、排除组逐个取反）与时间条件
+        # 直接下推给 find，Python 端随后按同样规则精筛，保证结果与历史语义完全一致
         mtime_minutes = int(mtime_seconds / 60) if mtime_seconds != float('inf') else 0
+        name_expr = _find_name_expr(include_keywords, include_logic, exclude_keywords)
+        expr = ''
+        if mtime_seconds != float('inf'):
+            expr += f' -mmin -{mtime_minutes}'
+        if name_expr:
+            expr += ' ' + name_expr
 
-        # 粗筛策略：
-        # - 包含逻辑为"和"时，可以用第一个关键词做 find -name 粗筛（因为"和"要求全有，
-        #   第一个关键词不满足的一定不匹配）
-        # - 包含逻辑为"或"时，不能用单个关键词粗筛，否则会漏掉含其他关键词的文件
-        if include_keywords and include_logic == '和':
-            first_kw = include_keywords[0]
-        else:
-            first_kw = ''
-
-        # 构造find命令（只按时间 + 第一个关键词粗筛）
-        if mtime_seconds == float('inf') and not first_kw:
-            dir_find_cmd = f'{sudo_prefix}find "{remote_path}" -type d -not -path "{remote_path}"'
-            file_find_cmd = f'{sudo_prefix}find "{remote_path}" -type f'
-        elif mtime_seconds == float('inf'):
-            dir_find_cmd = f'{sudo_prefix}find "{remote_path}" -type d -not -path "{remote_path}" -name "*{first_kw}*"'
-            file_find_cmd = f'{sudo_prefix}find "{remote_path}" -type f -name "*{first_kw}*"'
-        elif not first_kw:
-            dir_find_cmd = f'{sudo_prefix}find "{remote_path}" -type d -not -path "{remote_path}" -mmin -{mtime_minutes}'
-            file_find_cmd = f'{sudo_prefix}find "{remote_path}" -type f -mmin -{mtime_minutes}'
-        else:
-            dir_find_cmd = f'{sudo_prefix}find "{remote_path}" -type d -not -path "{remote_path}" -name "*{first_kw}*" -mmin -{mtime_minutes}'
-            file_find_cmd = f'{sudo_prefix}find "{remote_path}" -type f -name "*{first_kw}*" -mmin -{mtime_minutes}'
+        dir_find_cmd = (f'{sudo_prefix}find "{remote_path}" -type d '
+                        f'-not -path "{remote_path}"{expr}')
+        file_find_cmd = f'{sudo_prefix}find "{remote_path}" -type f{expr}'
 
         # 执行目录查找
         stdin, stdout, stderr = self.ssh.exec_command(dir_find_cmd)
@@ -1584,8 +1611,9 @@ class SSHTools(object):
     def _remote_pack(self, grouped_entries, remote_list_paths, sudo_prefix, remote_tar_path, progress_cb):
         """服务器端 tar 打包（不压缩）。返回 (包大小字节, 打包错误明细)；
         包无效或传输被中止时大小为 0"""
-        if progress_cb:
-            progress_cb('pack', 0, 0, '服务器端打包中...')
+        total_groups = len(grouped_entries)
+        if progress_cb and total_groups:
+            progress_cb('pack', 0, total_groups, '服务器端打包中')
         tar_errors = []
         for g, (src_parent, rels) in enumerate(grouped_entries.items()):
             if self.is_aborted():
@@ -1603,6 +1631,9 @@ class SSHTools(object):
             exit_status = stdout.channel.recv_exit_status()
             if exit_status != 0:
                 tar_errors.append(f"源目录 {src_parent}: {tar_err or f'退出码 {exit_status}'}")
+            if progress_cb:
+                progress_cb('pack', g + 1, total_groups,
+                            os.path.basename(src_parent) or src_parent)
 
         # sudo 打包时包属主为 root，放开读权限供下载会话读取
         # （无 sudo 时包以登录用户身份生成，本身可读，无需 chmod）
@@ -1642,6 +1673,15 @@ class SSHTools(object):
         logger.debug(f"打包完成，大小: {tar_size / 1048576:.2f} M")
         return tar_size, tar_errors
 
+    @staticmethod
+    def _remove_local_artifact(path):
+        """删除本地半成品文件（不存在或删不掉时忽略）"""
+        try:
+            if path and os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+
     def _download_and_process(self, remote_tar_path, remote_list_paths, local_path,
                               pack, archive_name, tar_size, progress_cb, sudo_prefix):
         """下载包并按 pack 语义落包或本地解包，最后清理远端临时文件。返回是否成功"""
@@ -1664,26 +1704,22 @@ class SSHTools(object):
 
             self.get_file(remote_tar_path, local_target,
                           progress=_dl_progress if progress_cb else None)
+            # 连接中断可能在不抛异常的情况下留下截断的半成品，大小必须与远端一致
+            local_size = os.path.getsize(local_target)
+            if tar_size > 0 and local_size != tar_size:
+                raise IOError(f"文件不完整 ({local_size}/{tar_size} 字节)")
             if progress_cb:
                 progress_cb('download', tar_size, tar_size, '')
         except TransferAborted:
             logger.warning('下载被中止！')
+            self._remove_local_artifact(local_target)
             self._cleanup_remote_artifacts(remote_tar_path, remote_list_paths, sudo_prefix)
-            try:
-                if os.path.exists(local_target):
-                    os.remove(local_target)
-            except OSError:
-                pass
             self.end_transfer()
             return False
         except Exception as e:
-            logger.error(f"\n下载失败: {e}")
+            logger.error(f"下载失败: {e}")
+            self._remove_local_artifact(local_target)
             self._cleanup_remote_artifacts(remote_tar_path, remote_list_paths, sudo_prefix)
-            try:
-                if os.path.exists(local_target):
-                    os.remove(local_target)
-            except OSError:
-                pass
             self.end_transfer()
             return False
 
@@ -1697,25 +1733,16 @@ class SSHTools(object):
                 self._extract_tar_local(local_target, local_path, progress_cb)
             except TransferAborted:
                 logger.warning('解包被中止！')
-                try:
-                    os.remove(local_target)
-                except OSError:
-                    pass
+                self._remove_local_artifact(local_target)
                 self.end_transfer()
                 return False
             except Exception as e:
                 logger.error(f"解包失败: {e}")
-                try:
-                    os.remove(local_target)
-                except OSError:
-                    pass
+                self._remove_local_artifact(local_target)
                 self.end_transfer()
                 return False
             # 解包完成，删除中转包
-            try:
-                os.remove(local_target)
-            except OSError:
-                pass
+            self._remove_local_artifact(local_target)
 
         # ---- 清理远端临时文件 ----
         self._cleanup_remote_artifacts(remote_tar_path, remote_list_paths, sudo_prefix)

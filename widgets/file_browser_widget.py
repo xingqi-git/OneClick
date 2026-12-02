@@ -212,6 +212,13 @@ class FileBrowserWidget(QtWidgets.QWidget):
         self.dir_size_computed.connect(self._on_dir_size_ok)
         self.dir_size_failed.connect(self._on_dir_size_fail)
 
+        # 目录刷新防抖：短时间内的多次刷新请求（连续操作/连点刷新）合并为一次加载
+        self._pending_refresh_path = None
+        self._refresh_timer = QtCore.QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(200)
+        self._refresh_timer.timeout.connect(self._on_refresh_timeout)
+
     def _init_ui(self):
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -363,14 +370,26 @@ class FileBrowserWidget(QtWidgets.QWidget):
         self._load_path(path)
 
     def refresh(self):
+        """请求刷新当前目录：短时间内的多次请求合并为一次加载"""
         if not self.is_connected():
             return
-        self._load_path(self._current_path)
+        self._pending_refresh_path = self._current_path
+        self._refresh_timer.start()
+
+    def _on_refresh_timeout(self):
+        path = self._pending_refresh_path
+        self._pending_refresh_path = None
+        if path is None or not self.is_connected():
+            return
+        self._load_path(path)
 
     def _load_path(self, path):
         """加载指定远程路径"""
         if not self.is_connected():
             return
+        # 导航加载一次就是最新结果，撤销排队中的刷新请求，避免稍后又跳回旧目录
+        self._refresh_timer.stop()
+        self._pending_refresh_path = None
         try:
             items = self._ssh_tool.fs_listdir(path)
         except Exception as e:

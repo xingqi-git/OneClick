@@ -374,8 +374,9 @@ class ResourceMonitorDialog2(QDialog, resource_monitor_dlg.Ui_Dialog):
 
         def on_thread_finished():
             thread.deleteLater()
-            self.parent.sc_threads.pop(self.lookup_thread_id)
-            self.lookup_thread_id = None
+            self.parent._unregister_thread(lookup_name)
+            if self.lookup_thread_id == lookup_name:
+                self.lookup_thread_id = None
 
         # 初始化worker
         worker = qthread_worker.OneClickWorker(
@@ -387,12 +388,8 @@ class ResourceMonitorDialog2(QDialog, resource_monitor_dlg.Ui_Dialog):
         thread = QThread()
 
         # 保存线程和worker
-        self.parent.thread_count += 1
-        self.lookup_thread_id = f'sc_thread_{self.parent.thread_count}'
-        self.parent.sc_threads[self.lookup_thread_id] = {
-            'worker': worker,
-            'thread': thread
-        }
+        lookup_name = self.parent._register_thread(thread, worker)
+        self.lookup_thread_id = lookup_name
 
         # worker移动到线程
         worker.moveToThread(thread)
@@ -484,8 +481,9 @@ class ResourceMonitorDialog2(QDialog, resource_monitor_dlg.Ui_Dialog):
 
         def on_thread_finished():
             thread.deleteLater()
-            self.parent.sc_threads.pop(self.lookup_thread_id)
-            self.lookup_thread_id = None
+            self.parent._unregister_thread(lookup_name)
+            if self.lookup_thread_id == lookup_name:
+                self.lookup_thread_id = None
 
 
         # worker用于定时检查ssh连接状态
@@ -493,12 +491,8 @@ class ResourceMonitorDialog2(QDialog, resource_monitor_dlg.Ui_Dialog):
 
         thread = QThread()
 
-        self.parent.thread_count += 1
-        self.lookup_thread_id = f'sc_thread_{self.parent.thread_count}'
-        self.parent.sc_threads[self.lookup_thread_id] = {
-            'worker': worker,
-            'thread': thread
-        }
+        lookup_name = self.parent._register_thread(thread, worker)
+        self.lookup_thread_id = lookup_name
 
         worker.moveToThread(thread)
 
@@ -582,8 +576,9 @@ class ResourceMonitorDialog2(QDialog, resource_monitor_dlg.Ui_Dialog):
                 thread.quit()
             def on_local_thread_finished():
                 thread.deleteLater()
-                self.parent.sc_threads.pop(self.work_thread_id)
-                self.work_thread_id = None
+                self.parent._unregister_thread(work_name)
+                if self.work_thread_id == work_name:
+                    self.work_thread_id = None
 
             # 创建worker
             worker = qthread_worker.OneClickWorker(do_local_worker)
@@ -592,12 +587,8 @@ class ResourceMonitorDialog2(QDialog, resource_monitor_dlg.Ui_Dialog):
             thread = QThread()
 
             # 保存线程和worker
-            self.parent.thread_count += 1
-            self.work_thread_id = f'sc_thread_{self.parent.thread_count}'
-            self.parent.sc_threads[self.work_thread_id] = {
-                'worker': worker,
-                'thread': thread
-            }
+            work_name = self.parent._register_thread(thread, worker)
+            self.work_thread_id = work_name
 
             worker.moveToThread(thread)
 
@@ -760,8 +751,9 @@ class ResourceMonitorDialog2(QDialog, resource_monitor_dlg.Ui_Dialog):
 
             def on_ssh_thread_finished():
                 thread.deleteLater()
-                self.parent.sc_threads.pop(self.work_thread_id)
-                self.work_thread_id = None
+                self.parent._unregister_thread(work_name)
+                if self.work_thread_id == work_name:
+                    self.work_thread_id = None
 
             op_id = f"rm_upload_{int(time.time()*1000)}"
             worker = qthread_worker.OneClickWorker(
@@ -770,12 +762,8 @@ class ResourceMonitorDialog2(QDialog, resource_monitor_dlg.Ui_Dialog):
             thread = QThread()
 
             # 保存线程和worker
-            self.parent.thread_count += 1
-            self.work_thread_id = f'sc_thread_{self.parent.thread_count}'
-            self.parent.sc_threads[self.work_thread_id] = {
-                'worker': worker,
-                'thread': thread
-            }
+            work_name = self.parent._register_thread(thread, worker)
+            self.work_thread_id = work_name
 
             worker.moveToThread(thread)
 
@@ -850,19 +838,16 @@ class ResourceMonitorDialog2(QDialog, resource_monitor_dlg.Ui_Dialog):
                 thread.quit()
             def on_thread_finished():
                 thread.deleteLater()
-                self.parent.sc_threads.pop(self.work_thread_id)
-                self.work_thread_id = None
+                self.parent._unregister_thread(work_name)
+                if self.work_thread_id == work_name:
+                    self.work_thread_id = None
 
             worker = qthread_worker.OneClickWorker(do_stop_monitor, op_name=self.button_name)
             thread = QThread()
 
             # 保存线程和worker
-            self.parent.thread_count += 1
-            self.work_thread_id = f'sc_thread_{self.parent.thread_count}'
-            self.parent.sc_threads[self.work_thread_id] = {
-                'worker': worker,
-                'thread': thread
-            }
+            work_name = self.parent._register_thread(thread, worker)
+            self.work_thread_id = work_name
 
             worker.moveToThread(thread)
 
@@ -955,19 +940,16 @@ class ResourceMonitorDialog2(QDialog, resource_monitor_dlg.Ui_Dialog):
 
             def on_thread_finished():
                 thread.deleteLater()
-                self.parent.sc_threads.pop(self.work_thread_id)
-                self.work_thread_id = None
+                self.parent._unregister_thread(work_name)
+                if self.work_thread_id == work_name:
+                    self.work_thread_id = None
 
             worker = qthread_worker.OneClickWorker(do_stop_monitor, op_name=self.button_name)
             thread = QThread()
 
             # 保存线程和worker
-            self.parent.thread_count += 1
-            self.work_thread_id = f'sc_thread_{self.parent.thread_count}'
-            self.parent.sc_threads[self.work_thread_id] = {
-                'worker': worker,
-                'thread': thread
-            }
+            work_name = self.parent._register_thread(thread, worker)
+            self.work_thread_id = work_name
 
             worker.moveToThread(thread)
 
@@ -1065,21 +1047,15 @@ class ResourceMonitorDialog2(QDialog, resource_monitor_dlg.Ui_Dialog):
 
         def on_thread_finished():
             thread.deleteLater()
-            if thread_id in self.parent.sc_threads:
-                self.parent.sc_threads.pop(thread_id)
+            self.parent._unregister_thread(thread_id)
             if self.work_thread_id == thread_id:
                 self.work_thread_id = None
 
         worker = qthread_worker.OneClickWorker(do_clean, op_name=self.button_name)
         thread = QThread()
 
-        self.parent.thread_count += 1
-        thread_id = f'sc_thread_{self.parent.thread_count}'
+        thread_id = self.parent._register_thread(thread, worker)
         self.work_thread_id = thread_id
-        self.parent.sc_threads[thread_id] = {
-            'worker': worker,
-            'thread': thread
-        }
 
         worker.moveToThread(thread)
         worker.log_signal.connect(self._log)
@@ -1334,21 +1310,15 @@ class ResourceMonitorDialog2(QDialog, resource_monitor_dlg.Ui_Dialog):
 
                 def on_thread_finished():
                     thread.deleteLater()
-                    if s_thread_id in self.parent.sc_threads:
-                        self.parent.sc_threads.pop(s_thread_id)
+                    self.parent._unregister_thread(s_thread_id)
                     if self.work_thread_id == s_thread_id:
                         self.work_thread_id = None
 
                 worker = qthread_worker.OneClickWorker(do_clean_cmd, op_name=self.button_name)
                 thread = QThread()
 
-                self.parent.thread_count += 1
-                s_thread_id = f'sc_thread_{self.parent.thread_count}'
+                s_thread_id = self.parent._register_thread(thread, worker)
                 self.work_thread_id = s_thread_id
-                self.parent.sc_threads[s_thread_id] = {
-                    'worker': worker,
-                    'thread': thread
-                }
 
                 worker.moveToThread(thread)
                 worker.log_signal.connect(self._log)
@@ -1656,8 +1626,9 @@ class ResourceMonitorDialog2(QDialog, resource_monitor_dlg.Ui_Dialog):
 
         def on_thread_finished():
             thread.deleteLater()
-            self.parent.sc_threads.pop(self.work_thread_id)
-            self.work_thread_id = None
+            self.parent._unregister_thread(work_name)
+            if self.work_thread_id == work_name:
+                self.work_thread_id = None
 
         op_id = f"rm_download_{int(time.time()*1000)}"
 
@@ -1671,6 +1642,10 @@ class ResourceMonitorDialog2(QDialog, resource_monitor_dlg.Ui_Dialog):
             if phase == 'find':
                 progress_dialog.setLabelText(f"查找中... 找到{total_i}个文件")
                 progress_dialog.setRange(0, 0)
+            elif phase == 'pack' and total_i > 0:
+                progress_dialog.setRange(0, 100)
+                progress_dialog.setValue(int(current_i * 100 / total_i))
+                progress_dialog.setLabelText(f"打包中... {extra}" if extra else "打包中...")
             elif phase == 'download' and total_i > 0:
                 pct = int(current_i * 100 / total_i)
                 progress_dialog.setRange(0, 100)
@@ -1700,12 +1675,8 @@ class ResourceMonitorDialog2(QDialog, resource_monitor_dlg.Ui_Dialog):
         )
         thread = QThread()
 
-        self.parent.thread_count += 1
-        self.work_thread_id = f'sc_thread_{self.parent.thread_count}'
-        self.parent.sc_threads[self.work_thread_id] = {
-            'worker': worker,
-            'thread': thread
-        }
+        work_name = self.parent._register_thread(thread, worker)
+        self.work_thread_id = work_name
 
         worker.moveToThread(thread)
 
@@ -1878,15 +1849,14 @@ class ResourceMonitorDialog2(QDialog, resource_monitor_dlg.Ui_Dialog):
         self.parent.save_config()
 
         # 安全结束监控线程
-        if self.work_thread_id is not None and self.work_thread_id in self.parent.sc_threads:
-            # 仅当字典里确实还有这个线程对象时才操作
-            thread_data = self.parent.sc_threads[self.work_thread_id]
+        thread_data = self.parent.sc_threads.get(self.work_thread_id)
+        if thread_data:
             # 退出线程
             thread_data['thread'].quit()
 
         # 安全结束查询线程
-        if self.lookup_thread_id is not None and self.lookup_thread_id in self.parent.sc_threads:
-            thread_data = self.parent.sc_threads[self.lookup_thread_id]
+        thread_data = self.parent.sc_threads.get(self.lookup_thread_id)
+        if thread_data:
             # 停止循环，触发finished信号清理worker
             self.stop_flag = True
             # 退出线程

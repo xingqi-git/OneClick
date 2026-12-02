@@ -54,6 +54,14 @@
 - MainWindowLogic 的 ScrollSafeTabBar：绘制完后用底色覆盖左右滚动按钮占位区，标签干净截断。
 - 分组/终端两处 QTabWidget 均换用；分组栏**不要 setStyleSheet**（会让 QTabBar 走 QStyleSheetStyle 渲染路径，几何随系统主题/DPI 变化，曾在测试机复现箭头压标签），corner「+」容器父对象设为 tabWidget 与终端栏一致。
 
+## 2026-12-01 P2 五项（刷新防抖 / 打包进度 / 线程竞态 / find 下推 / 终端可用性）
+- **文件浏览器刷新防抖**：`FileBrowserWidget.refresh()` 不再直接 `_load_path`，改为记录挂起路径 + 200ms 单次 QTimer，多次请求合并为一次；`_load_path()` 入口停表并清挂起（导航即最新结果），避免定时器稍后把视图刷回旧目录。SFTP 列目录仍是同步调用，防抖只解决重复触发。
+- **打包进度按组推进**：`_remote_pack` 首条发 (0, 组数, '服务器端打包中')，每组 tar 完成后发 (g+1, 组数, 源目录名)，末条仍是 (1,1,'打包完成 (xMB)')。不做包大小轮询（需额外 dirsize/du 轮询，收益低）；单组极大时进度仍会停在该组，按组粒度是取舍结果。资源监控下载进度框补 `phase=='pack'` 分支同步显示。
+- **sc_threads 竞态收口**：注册/注销全部改走 `_register_thread/_unregister_thread`（幂等 pop），finished 闭包**捕获本次线程名到局部变量**再判等后置空实例属性，杜绝"旧线程 finish 把新线程 id 置 None"；closeEvent 的"存在性检查 + 取值"合并为一次 `.get()`，不使用 `[]` 二次索引。
+- **find 名称条件下推**：`_find_name_expr` 生成 `-name` 子句——包含'和'=逐个 AND，包含'或'=`\( ... -o ... \)`，不包含组=每个关键词 `! -name`（因 `_match_filename` 中不包含的'和'/'或'语义等价，都是"一个都不许出现"）。关键词内 `* ? [ ] \` 按字面量转义（保证不漏筛），再按 shell 双引号规则转义 `\ " $ \``；Python 端 `_match_filename` 精筛保留，作为语义兜底。
+- **终端可用性**：滚轮改为一格 3 行并驱动滚动条（自动跟随由 `_on_scrollbar_changed` 统一维护，去掉原来 super().wheelEvent 的间接行为）；新增 Ctrl+Shift+F 搜索（QInputDialog 取词 → 全屏高亮 + 跳到首个命中，同词重复搜索自动跳下一个，空词清除高亮）、右键"复制全部"（历史+当前屏整段文本）、Ctrl+Shift+A 全选。高亮不预计算全量命中表，只在绘制可见行时按行扫描，避免 2000 行历史每帧全扫。
+- 验证：py_compile + 导入通过；冒烟覆盖防抖合并/导航撤销、分组进度序列、find 表达式字符串与"下推必须不漏筛"随机对拍、终端搜索/全选/整段文本/滚轮行数与跳转可见性。**待真机回归**。
+
 ## 其他
 - 绘图窗口「更新数据」的单文件下载改走 SCP（GraphWindowLogic do_update），与主传输约定一致；不加 sftp/scp 降级（用户明确要求，全项目无降级机制）。背景：2026-11-23 起某现场网络策略阻断 sftp 子系统（exec/SCP 正常），导致 sftp 版更新数据全挂，详见 pitfalls.md。
 - 版本号固定 Windows 四段式 `2.5.0.0`（version.py），spec 直接 split 转元组，格式错立即报错。

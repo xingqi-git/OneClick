@@ -418,7 +418,13 @@ class TerminalWidget(QtWidgets.QAbstractScrollArea):
 
         # 自动滚动
         self._auto_scroll = True
-        self.verticalScrollBar().valueChanged.connect(self._on_scrollbar_changed)
+        sb = self.verticalScrollBar()
+        sb.setSingleStep(1)
+        sb.valueChanged.connect(self._on_scrollbar_changed)
+
+        # 搜索（关键词高亮 + 重复搜索跳到下一个匹配）
+        self._search_term = ''
+        self._search_origin = None  # 上一个命中的 (row, col)
 
         # 文本选中
         self._selecting = False
@@ -705,6 +711,7 @@ class TerminalWidget(QtWidgets.QAbstractScrollArea):
         cols = self._screen.columns
         baseline = y + self._char_ascent
         fm = painter.fontMetrics()
+        hits = self._search_hits_for_line(line, cols)
 
         i = 0           # 字符索引
         col_pos = 0     # 当前视觉列号
@@ -722,8 +729,9 @@ class TerminalWidget(QtWidgets.QAbstractScrollArea):
             if w <= 0:
                 w = 1
 
-            # 计算选中状态
+            # 计算选中/搜索命中状态
             is_selected = self._range_selected(abs_row, col_pos, col_pos + w)
+            is_hit = any(s <= col_pos < e for s, e in hits)
 
             fg = self._resolve_fg(ch)
             bg = self._resolve_bg(ch)
@@ -731,9 +739,12 @@ class TerminalWidget(QtWidgets.QAbstractScrollArea):
             cell_width = w * self._char_width  # 格子总宽度
             draw_x = col_pos * self._char_width
 
-            if ch.reverse or is_selected:
+            if ch.reverse or is_selected or is_hit:
                 if is_selected:
                     bg_color = QtGui.QColor('#264F78')  # VS Code 风格选中色
+                    fg_color = QtGui.QColor(_DEFAULT_FG)
+                elif is_hit:
+                    bg_color = QtGui.QColor('#6B4B00')  # 搜索命中底色
                     fg_color = QtGui.QColor(_DEFAULT_FG)
                 else:
                     bg_color = QtGui.QColor(fg)
@@ -1006,6 +1017,115 @@ class TerminalWidget(QtWidgets.QAbstractScrollArea):
             lines.append(''.join(chars))
         return '\n'.join(lines)
 
+    # ===================== 搜索 / 整段复制 =====================
+
+    def _line_text_and_cols(self, line, cols):
+        """一行 → (文本, 每个字符的视觉列区间)。宽字符占位符（空串）不占视觉宽度"""
+        chars = []
+        colmap = []
+        x = 0
+        i = 0
+        while i < cols:
+            ch = line[i]
+            if ch.data == '':
+                i += 1
+                continue
+            w = self._wcwidth(ch.data) if ch.data else 1
+            if w <= 0:
+                w = 1
+            chars.append(ch.data)
+            colmap.append((x, x + w))
+            x += w
+            i += 1
+        return ''.join(chars), colmap
+
+    def _search_hits_for_line(self, line, cols):
+        """当前搜索关键词在该行的命中区间 [(起始列, 结束列)]"""
+        if not self._search_term:
+            return ()
+        text, colmap = self._line_text_and_cols(line, cols)
+        hits = []
+        start = text.find(self._search_term)
+        while start >= 0:
+            end = start + len(self._search_term) - 1
+            hits.append((colmap[start][0], colmap[end][1]))
+            start = text.find(self._search_term, start + 1)
+        return hits
+
+    def _find_match(self, term, start_row):
+        """从 start_row 起向下查找关键词（到末尾回绕），返回首个命中的 (row, col)"""
+        total = self._total_lines()
+        if total <= 0:
+            return None
+        cols = self._screen.columns
+        for k in range(total):
+            row = (start_row + k) % total
+            line = self._get_line(row)
+            if line is None:
+                continue
+            text, colmap = self._line_text_and_cols(line, cols)
+            idx = text.find(term)
+            if idx >= 0:
+                return row, colmap[idx][0]
+        return None
+
+    def _scroll_to_row(self, row):
+        """把指定行滚动进可视区域（已可见则不动）"""
+        sb = self.verticalScrollBar()
+        visible = self._visible_rows()
+        top = sb.value()
+        if row < top or row >= top + visible:
+            sb.setValue(max(0, min(sb.maximum(), row - visible // 3)))
+
+    def _search_prompt(self):
+        """搜索：高亮全部命中并跳到首个匹配；同一关键词再次搜索跳到下一个"""
+        if self._screen is None:
+            return
+        term, ok = QtWidgets.QInputDialog.getText(self, "搜索", "关键词:", text=self._search_term)
+        if not ok:
+            return
+        term = term.strip()
+        if not term:
+            self._search_term = ''
+            self._search_origin = None
+            self.viewport().update()
+            return
+        if term == self._search_term and self._search_origin is not None:
+            start_row = self._search_origin[0] + 1
+        else:
+            start_row = self._scroll_offset
+        hit = self._find_match(term, start_row)
+        self._search_term = term
+        self._search_origin = hit
+        if hit is None:
+            self.viewport().update()
+            QtWidgets.QMessageBox.information(self, "搜索", "未找到匹配内容")
+            return
+        self._scroll_to_row(hit[0])
+        self.viewport().update()
+
+    def _all_text(self):
+        """整段内容：历史行 + 当前屏"""
+        if self._screen is None:
+            return ''
+        cols = self._screen.columns
+        lines = []
+        for row in range(self._total_lines()):
+            line = self._get_line(row)
+            if line is None:
+                lines.append('')
+                continue
+            text, _ = self._line_text_and_cols(line, cols)
+            lines.append(text.rstrip())
+        return '\n'.join(lines).rstrip('\n')
+
+    def _select_all(self):
+        total = self._total_lines()
+        if total > 0 and self._screen is not None:
+            self._sel_start = (0, 0)
+            self._sel_end = (total - 1, self._screen.columns)
+            self.viewport().update()
+
     # ===================== 右键菜单 =====================
 
     def contextMenuEvent(self, event):
@@ -1014,8 +1134,10 @@ class TerminalWidget(QtWidgets.QAbstractScrollArea):
 
         act_copy = menu.addAction("复制")
         act_copy.setEnabled(has_sel)
+        act_copy_all = menu.addAction("复制全部")
         act_paste = menu.addAction("粘贴")
         act_select_all = menu.addAction("全选")
+        act_search = menu.addAction("搜索")
 
         action = menu.exec_(event.globalPos())
         if action is None:
@@ -1024,17 +1146,19 @@ class TerminalWidget(QtWidgets.QAbstractScrollArea):
             text = self._selected_text()
             if text:
                 QtWidgets.QApplication.clipboard().setText(text)
+        elif action == act_copy_all:
+            text = self._all_text()
+            if text:
+                QtWidgets.QApplication.clipboard().setText(text)
         elif action == act_paste:
             text = QtWidgets.QApplication.clipboard().text()
             if text:
                 text = text.replace('\r\n', '\r').replace('\n', '\r')
                 self.paste_sent.emit(text)
         elif action == act_select_all:
-            total = self._total_lines()
-            if total > 0 and self._screen is not None:
-                self._sel_start = (0, 0)
-                self._sel_end = (total - 1, self._screen.columns)
-                self.viewport().update()
+            self._select_all()
+        elif action == act_search:
+            self._search_prompt()
 
     # ===================== 键盘输入 =====================
 
@@ -1080,6 +1204,18 @@ class TerminalWidget(QtWidgets.QAbstractScrollArea):
             if text:
                 text = text.replace('\r\n', '\r').replace('\n', '\r')
                 self.paste_sent.emit(text)
+            event.accept()
+            return
+        # Ctrl+Shift+F 搜索（重复执行跳到下一个匹配）
+        if key == QtCore.Qt.Key_F and modifiers & QtCore.Qt.ShiftModifier \
+                and modifiers & QtCore.Qt.ControlModifier:
+            self._search_prompt()
+            event.accept()
+            return
+        # Ctrl+Shift+A 全选（不发给远端）
+        if key == QtCore.Qt.Key_A and modifiers & QtCore.Qt.ShiftModifier \
+                and modifiers & QtCore.Qt.ControlModifier:
+            self._select_all()
             event.accept()
             return
 
@@ -1244,13 +1380,17 @@ class TerminalWidget(QtWidgets.QAbstractScrollArea):
     def wheelEvent(self, event):
         if self._screen is None:
             return
-        # 终端模式下，向上滚动发送鼠标滚轮序列给应用（如 vim）
-        # 简化处理：直接用滚动条滚动
+        delta = event.angleDelta().y()
+        if delta == 0:
+            event.ignore()
+            return
+        # 一格滚轮滚 3 行，向上滚动时脱离自动跟随（停在历史位置）
+        steps = int(delta / 120 * 3)
+        if steps == 0:
+            steps = 3 if delta > 0 else -3
         sb = self.verticalScrollBar()
-        old_val = sb.value()
-        super().wheelEvent(event)
-        if sb.value() < old_val:
-            self._auto_scroll = False
+        sb.setValue(sb.value() - steps)
+        event.accept()
 
     # ===================== 大小变化 =====================
 

@@ -2,6 +2,9 @@
 
 ## 已完成（2026-12-01）
 - P1 三项完成（编译+导入+offscreen 冒烟通过）：①获取文件/发送文件对话框抽出 `dialogs/source_list_dialog_mixin.py` 共享 14 个方法，两文件净减约 500 行，`_reset_target()` 承接各自目的路径重置；②文件名非法字符正则收口到 `utils/validators.has_invalid_filename_chars`，`SKIP_BATCH_TYPES` 上移为 `config_schema.NON_BATCH_COMMAND_TYPES`；③`SSHTools.connect()` 补 docstring 说明 sudo 探测副作用。P1-6（monitor_scripts base64）经评估否决，理由见 decisions.md。**待真机回归**：获取文件/发送文件对话框（服务器下拉、筛选条件切换、重置、创建/编辑按钮）
+- P2 五项完成（逐项 py_compile + 冒烟通过）：⑧文件浏览器目录刷新改 QTimer 单次 200ms 防抖 + 挂起路径合并，导航加载会撤销排队中的刷新；⑨`_remote_pack` 按组推进打包进度，资源监控下载进度框补 `pack` 分支；⑪get_files 名称条件全量下推 find（包含组按和/或组合、排除组逐个 `! -name`、关键词按字面量转义），Python 端精筛兜底；⑫sc_threads 竞态收口：注册/注销统一走 `_register_thread/_unregister_thread`，finished 闭包捕获本次线程名，closeEvent 存在性检查与取值合并为一次 get；⑩终端滚轮 3 行/格、Ctrl+Shift+F 搜索（高亮 + 同词跳到下一个）、右键"复制全部"、Ctrl+Shift+A 全选。**待真机回归**：文件浏览器刷新与排序、打包下载进度、终端滚动/搜索/复制
+- 打包下载半成品清理：`_download_and_process` 新增下载后大小校验（本地 ≠ 远端即判失败），失败/中止/解包异常路径统一经 `_remove_local_artifact` 删除本地包；冒烟覆盖异常、静默截断、中止、正常落包四条路径
+- 文件浏览器拥有者列解析改三级链（`_build_entries_from_attrs`）：SFTP longname 第3列优先（sshd 内部解析，MobaXterm 同款思路）→ `id -un` 批量解析兜底 → 数字 uid 回退；uid 缺失显示空串（原显示 'None'）。起因：某 32 位红帽 `id -un 0` 输出 "0"（id 命令不可靠），拥有者列全显示 0；exec 后端 `find %u` 不经 id 命令本就可靠，无需改。冒烟 7 条路径通过，**待真机回归**（红帽机器上拥有者列应显示 root）
 
 ## 已完成（2026-11 近期）
 - P0 重构三项完成（编译+冒烟通过，**待真机回归**）：①transfer_stat 收口为 begin/end/abort/is_aborted 唯一入口（SSHTools+WindowsTools，abort 同步置 win_tool）；②线程登记统一为 MainWindowLogic._register_thread/_unregister_thread/_abort_threads 三方法（未建独立类，理由见 decisions.md），10 处注册/10 处注销/2 处中止点收敛；③get_files 拆为 6 个私有方法，主函数只做流程编排
@@ -20,6 +23,7 @@
 - .trae/memory/ 项目记忆体系建立（本目录，随 git 跨电脑同步）
 
 ## 待办
+- [ ] 用户测试机验证 P1/P2 改动（对话框、文件浏览器刷新与排序、打包进度、终端滚动/搜索）
 - [ ] 用户测试机验证分组标签栏箭头（需用户自行打包后测）
 - [ ] 服务器手动清理残留：`rm -rf "/home/osadmin/C:\Users\..."` 怪目录（用户自行决定）
 - [ ] （可选）弱网对话框外层死变量 user_path/script_path/clean_cmd 清理（无功能风险）

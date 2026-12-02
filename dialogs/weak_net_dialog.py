@@ -506,16 +506,15 @@ class WeakNetControlDialog(QDialog, weak_net_control_dlg.Ui_Dialog):
 
         def on_thread_finished():
             thread.deleteLater()
-            if self.lookup_thread_id in self.parent.sc_threads:
-                self.parent.sc_threads.pop(self.lookup_thread_id)
-            self.lookup_thread_id = None
+            self.parent._unregister_thread(lookup_name)
+            if self.lookup_thread_id == lookup_name:
+                self.lookup_thread_id = None
 
         worker = qthread_worker.OneClickWorker(do_status_check, op_name=self.button_name)
         thread = QThread()
 
-        self.parent.thread_count += 1
-        self.lookup_thread_id = f'sc_thread_{self.parent.thread_count}'
-        self.parent.sc_threads[self.lookup_thread_id] = {'worker': worker, 'thread': thread}
+        lookup_name = self.parent._register_thread(thread, worker)
+        self.lookup_thread_id = lookup_name
 
         worker.moveToThread(thread)
         worker.info_signal.connect(self.update_status)
@@ -839,9 +838,9 @@ class WeakNetControlDialog(QDialog, weak_net_control_dlg.Ui_Dialog):
 
         def on_thread_finished():
             thread.deleteLater()
-            if self.work_thread_id in self.parent.sc_threads:
-                self.parent.sc_threads.pop(self.work_thread_id)
-            self.work_thread_id = None
+            self.parent._unregister_thread(work_name)
+            if self.work_thread_id == work_name:
+                self.work_thread_id = None
 
         op_id = f"wn_upload_{int(time.time()*1000)}"
         worker = qthread_worker.OneClickWorker(
@@ -849,9 +848,8 @@ class WeakNetControlDialog(QDialog, weak_net_control_dlg.Ui_Dialog):
         )
         thread = QThread()
 
-        self.parent.thread_count += 1
-        self.work_thread_id = f'sc_thread_{self.parent.thread_count}'
-        self.parent.sc_threads[self.work_thread_id] = {'worker': worker, 'thread': thread}
+        work_name = self.parent._register_thread(thread, worker)
+        self.work_thread_id = work_name
 
         worker.moveToThread(thread)
         worker.info_signal.connect(self.message_info_box)
@@ -940,16 +938,15 @@ class WeakNetControlDialog(QDialog, weak_net_control_dlg.Ui_Dialog):
 
         def on_thread_finished():
             thread.deleteLater()
-            if self.work_thread_id in self.parent.sc_threads:
-                self.parent.sc_threads.pop(self.work_thread_id)
-            self.work_thread_id = None
+            self.parent._unregister_thread(work_name)
+            if self.work_thread_id == work_name:
+                self.work_thread_id = None
 
         worker = qthread_worker.OneClickWorker(do_stop, op_name=self.button_name)
         thread = QThread()
 
-        self.parent.thread_count += 1
-        self.work_thread_id = f'sc_thread_{self.parent.thread_count}'
-        self.parent.sc_threads[self.work_thread_id] = {'worker': worker, 'thread': thread}
+        work_name = self.parent._register_thread(thread, worker)
+        self.work_thread_id = work_name
 
         worker.moveToThread(thread)
         worker.info_signal.connect(self.message_info_box)
@@ -1023,16 +1020,15 @@ class WeakNetControlDialog(QDialog, weak_net_control_dlg.Ui_Dialog):
 
         def on_thread_finished():
             thread.deleteLater()
-            if self.work_thread_id in self.parent.sc_threads:
-                self.parent.sc_threads.pop(self.work_thread_id)
-            self.work_thread_id = None
+            self.parent._unregister_thread(work_name)
+            if self.work_thread_id == work_name:
+                self.work_thread_id = None
 
         worker = qthread_worker.OneClickWorker(do_clear, op_name=self.button_name)
         thread = QThread()
 
-        self.parent.thread_count += 1
-        self.work_thread_id = f'sc_thread_{self.parent.thread_count}'
-        self.parent.sc_threads[self.work_thread_id] = {'worker': worker, 'thread': thread}
+        work_name = self.parent._register_thread(thread, worker)
+        self.work_thread_id = work_name
 
         worker.moveToThread(thread)
         worker.info_signal.connect(self.message_info_box)
@@ -1065,15 +1061,14 @@ class WeakNetControlDialog(QDialog, weak_net_control_dlg.Ui_Dialog):
             self.save_current_config()
 
         # 安全结束监控线程
-        if self.work_thread_id is not None and self.work_thread_id in self.parent.sc_threads:
-            # 仅当字典里确实还有这个线程对象时才操作
-            thread_data = self.parent.sc_threads[self.work_thread_id]
+        thread_data = self.parent.sc_threads.get(self.work_thread_id)
+        if thread_data:
             # 退出线程
             thread_data['thread'].quit()
 
         # 安全结束查询线程
-        if self.lookup_thread_id is not None and self.lookup_thread_id in self.parent.sc_threads:
-            thread_data = self.parent.sc_threads[self.lookup_thread_id]
+        thread_data = self.parent.sc_threads.get(self.lookup_thread_id)
+        if thread_data:
             # 停止循环，触发finished信号清理worker
             self.stop_flag = True
             # 退出线程
